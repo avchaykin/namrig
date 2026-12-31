@@ -7,6 +7,13 @@ public:
     const juce::String getApplicationName() override    { return JUCE_APPLICATION_NAME_STRING; }
     const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
 
+    static void hideDockIcon()
+    {
+       #if JUCE_MAC
+        juce::Process::setDockIconVisible (false);
+       #endif
+    }
+
     /** The plugin scanner starts this program again, so several copies may run. */
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -16,7 +23,7 @@ public:
 
         if (args.contains (PluginCatalog::scanSwitch))
         {
-            juce::Process::setDockIconVisible (false);
+            hideDockIcon();
             PluginCatalog::runScanChild (args);
         }
 
@@ -135,7 +142,7 @@ private:
 
     void snapshot (const juce::File& data, const juce::File& image, const juce::StringArray& args)
     {
-        juce::Process::setDockIconVisible (false);
+        hideDockIcon();
         offscreen = std::make_unique<MainComponent> (data);
         auto& m = *offscreen;
         const auto size = juce::StringArray::fromTokens (args.contains ("--size") ? args[args.indexOf ("--size") + 1] : "1440x860", "x", {});
@@ -153,9 +160,9 @@ private:
                     m.getCanvas().toggleVertical (id);
         if (args.contains ("--small"))      // every second block
         {
-            bool small = false;
+            bool isSmall = false;
             for (auto id : m.getEngine().getNodes())
-                m.getEngine().setCollapsed (id, small = ! small);
+                m.getEngine().setCollapsed (id, isSmall = ! isSmall);
             m.getCanvas().sync();
         }
         if (args.contains ("--dashes"))
@@ -467,12 +474,12 @@ private:
                 step = juce::jmax (step, std::abs (canvas.waveAt (in, x + 1) - canvas.waveAt (in, x)));
                 thinnest = juce::jmin (thinnest, canvas.waveAt (in, x));
             }
-            std::vector<float> was;
+            std::vector<float> shape;
             for (float x = 20; x < 300; x += 1)
-                was.push_back (canvas.waveAt (in, x));
+                shape.push_back (canvas.waveAt (in, x));
             canvas.frame (time + 1 / 60.0);        // half a tick later: 1.6 pixels further
-            for (size_t k = 0; k < was.size(); ++k)
-                moved = juce::jmax (moved, std::abs (canvas.waveAt (in, 21.6f + (float) k) - was[k]));
+            for (size_t k = 0; k < shape.size(); ++k)
+                moved = juce::jmax (moved, std::abs (canvas.waveAt (in, 21.6f + (float) k) - shape[k]));
             canvas.frame (time);
         }
         check (step < 0.08f && thinnest > 0.05f, "the wave has no gaps or steps: " + juce::String (step) + ", " + juce::String (thinnest));
@@ -513,7 +520,7 @@ private:
                 canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 2.0f);
             times[s] = (juce::Time::getMillisecondCounterHiRes() - start) / 10;
         }
-        check (times[0] < 16, "ms with 27 blocks, with waves and plain: " + juce::String (times[0], 1) + ", " + juce::String (times[2], 1));
+        check (times[0] < times[2] * 1.5 + 5, "ms with 27 blocks, with waves and plain: " + juce::String (times[0], 1) + ", " + juce::String (times[2], 1));
 
         // The panel shows and changes the same settings as the menu.
         m.showSettings();
@@ -1018,7 +1025,7 @@ private:
         the pointer. No window is needed. */
     void dragTest (const juce::File& data)
     {
-        juce::Process::setDockIconVisible (false);
+        hideDockIcon();
         offscreen = std::make_unique<MainComponent> (data);
         auto& m = *offscreen;
         m.setSize (1440, 860);

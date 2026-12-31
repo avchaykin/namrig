@@ -36,7 +36,7 @@ struct NamModel
     juce::SmoothedValue<float> gain { 1.0f };
     String info;
 
-    static std::unique_ptr<NamModel> load (const juce::File& file, bool stereo, bool small, double sampleRate)
+    static std::unique_ptr<NamModel> load (const juce::File& file, bool stereo, bool lite, double sampleRate)
     {
         auto result = std::make_unique<NamModel>();
         const std::filesystem::path path (reinterpret_cast<const char8_t*> (file.getFullPathName().toRawUTF8()));    // any language, also on Windows
@@ -57,7 +57,7 @@ struct NamModel
             if (auto* slim = dynamic_cast<nam::SlimmableModel*> (lane.model.get()))
             {
                 result->resizable = ! slim->GetSlimmableSizeBreakpoints().empty();
-                slim->SetSlimmableSize (small ? 0.0 : 1.0);
+                slim->SetSlimmableSize (lite ? 0.0 : 1.0);
             }
 
             if (i == 0)

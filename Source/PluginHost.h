@@ -76,7 +76,7 @@ private:
     bool runsWhileBypassed() const override { return true; }
     void chooseLayout();
     void audioProcessorParameterChanged (AudioProcessor*, int, float) override {}
-    void audioProcessorChanged (AudioProcessor*, const ChangeDetails&) override;
+    void audioProcessorChanged (AudioProcessor*, const juce::AudioProcessorListener::ChangeDetails&) override;
 
     std::unique_ptr<juce::AudioPluginInstance> plugin;
     juce::String error, savedState;

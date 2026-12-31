@@ -933,7 +933,7 @@ void NodeView::loadFile (const juce::File& f)
     canvas.edited();
 }
 
-void NodeView::step (int direction)
+void NodeView::step (int by)
 {
     auto* nam = dynamic_cast<NamProcessor*> (proc());
     auto* cab = dynamic_cast<CabProcessor*> (proc());
@@ -948,7 +948,7 @@ void NodeView::step (int direction)
 
     const auto it = std::find (files.begin(), files.end(), current);
     const auto n = (int) files.size();
-    const auto at = it == files.end() ? 0 : ((int) (it - files.begin()) + direction + n) % n;
+    const auto at = it == files.end() ? 0 : ((int) (it - files.begin()) + by + n) % n;
     loadFile (files[(size_t) at]);
 }
 

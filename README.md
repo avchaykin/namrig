@@ -26,7 +26,8 @@ In this text, `cmd` is `ctrl` on Windows.
    - macOS 12 or later (Apple Silicon and Intel): try to open it, then choose `Open Anyway` in System Settings > Privacy & Security.
    - Windows 10 or 11 (64 bit): choose `More info` > `Run anyway`.
 2. **Allow microphone access.** The system treats every audio input as a microphone.
-3. **Choose your audio interface** as input and output in `settings` (top right), with a buffer of 64 or 128.
+3. **Choose your audio interface** as input and output in `settings` (top right), with a buffer of 64 or 128, or the smallest offered.
+   On Windows, first choose the driver: `ASIO` if your interface has one, otherwise `Windows Audio (Low Latency Mode)`.
 4. **Add your captures:** `models` > `+ add folder`, then choose the folders that contain your `.nam` files. Subfolders are included.
 5. **Load one** with a double-click.
 6. **Press `muted`** to start playing. The first start is silent on purpose.
@@ -155,7 +156,7 @@ to a solid line that is dashed when silent, or to plain lines.
 | It says `Not connected` | Plug the interface in again, or choose another one in `settings`. NamRig mutes instead of using the built-in microphone |
 | Crackling | Choose a larger buffer, or `Lite` in the NAM block if the capture offers it |
 | A plugin is missing | Instruments are not listed. A plugin that crashes during the scan is skipped |
-| A plugin crashes NamRig | The next start leaves plugins out and offers to load them one by one |
+| A plugin crashes NamRig at the start | The next start leaves plugins out. Press `Load plugin` on a block to try it again |
 
 The rig is saved continuously and restored at the next start. Settings and rigs are in `~/Library/Application Support/NamRig`
 on macOS and in `%APPDATA%\NamRig` on Windows.

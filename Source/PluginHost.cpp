@@ -351,7 +351,7 @@ void PluginProcessor::render (juce::AudioBuffer<float>& b)
             b.copyFrom (c, 0, view, juce::jmin (c, mainOuts - 1), 0, n);
 }
 
-void PluginProcessor::audioProcessorChanged (AudioProcessor*, const ChangeDetails& details)
+void PluginProcessor::audioProcessorChanged (AudioProcessor*, const juce::AudioProcessorListener::ChangeDetails& details)
 {
     if (details.latencyChanged)     // may arrive on any thread
         checkLatency = true;

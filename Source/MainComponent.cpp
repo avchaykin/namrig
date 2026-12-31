@@ -29,9 +29,9 @@ struct MainComponent::EditorWindow final : public juce::DocumentWindow
         auto* editor = p.createEditorAndMakeActive();
         if (editor == nullptr)
             editor = new juce::GenericAudioProcessorEditor (p);
-        const bool resizable = editor->isResizable();
+        const bool canResize = editor->isResizable();
         setContentOwned (editor, true);
-        setResizable (resizable, false);
+        setResizable (canResize, false);
     }
 
     ~EditorWindow() override { clearContentComponent(); }

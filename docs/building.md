@@ -14,7 +14,7 @@ Build files go to `~/Library/Caches/NamRig`.
 
 ## Windows
 
-Needs Windows 10 or 11, [CMake](https://cmake.org) and the "Desktop development with C++" part of Visual Studio 2022
+Needs Windows 10 or 11, [Git](https://git-scm.com), [CMake](https://cmake.org) and the "Desktop development with C++" part of Visual Studio 2022
 (the free Build Tools are enough). In PowerShell:
 
     .\build.ps1          # builds NamRig.exe
