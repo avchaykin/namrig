@@ -167,6 +167,8 @@ private:
         }
         if (args.contains ("--dashes"))
             m.setSignalStyle (Canvas::Signal::dashes);
+        if (args.contains ("--circles"))
+            m.setSignalStyle (Canvas::Signal::circles);
         if (args.contains ("--bent"))
             m.setBentCables (true);
         if (args.contains ("--light"))
@@ -243,6 +245,8 @@ private:
         m.setSize (1440, 860);
         m.newRig (0);
         m.setBentCables (args.contains ("--bent"));
+        if (args.contains ("--circles"))
+            m.setSignalStyle (Canvas::Signal::circles);
         auto& e = m.getEngine();
         auto& canvas = m.getCanvas();
         const auto nodes = e.getNodes();
@@ -366,7 +370,7 @@ private:
     }
 
     /** What cables show, and the settings. */
-    static int signalTest (MainComponent& m)
+    static int signalTest (MainComponent& m, const juce::File& data)
     {
         int failures = 0;
         const auto check = [&] (bool ok, const juce::String& what)
@@ -485,11 +489,39 @@ private:
         check (step < 0.08f && thinnest > 0.05f, "the wave has no gaps or steps: " + juce::String (step) + ", " + juce::String (thinnest));
         check (moved < 0.002f, "and keeps its shape while it moves: " + juce::String (moved, 5));
 
+        // Circles: evenly spaced, and each one moves on without changing its size.
+        float uneven = 0, resized = 0, largest = 0, smallest = 9;
+        int lost = 0;
+        for (int i = 0; i < 240; ++i)
+        {
+            play ((i % 80 < 20 ? 0.5f : 0.01f) * (0.5f + 0.5f * random.nextFloat()));
+            const auto now = canvas.circlesAlong (in, 300);
+            for (size_t k = 1; k < now.size(); ++k)
+                uneven = juce::jmax (uneven, std::abs (now[k].distance - now[k - 1].distance - 24));
+            canvas.frame (time + 1 / 60.0);
+            const auto later = canvas.circlesAlong (in, 310);
+            for (auto& one : now)
+            {
+                const auto same = std::find_if (later.begin(), later.end(), [&] (auto& l) { return std::abs (l.distance - one.distance - 1.6f) < 0.05f; });
+                lost += same == later.end() ? 1 : 0;
+                if (same != later.end())
+                    resized = juce::jmax (resized, std::abs (same->radius - one.radius));
+                largest = juce::jmax (largest, one.radius);
+                smallest = juce::jmin (smallest, one.radius);
+            }
+            canvas.frame (time);
+        }
+        check (uneven < 0.05f && lost == 0 && canvas.circlesAlong (in, 300).size() >= 12, "circles are evenly spaced and none gets lost: " + juce::String (uneven, 4) + ", " + juce::String (lost));
+        check (resized < 0.02f && largest <= 5 && largest > smallest * 1.4f, "they keep their size, louder is larger: " + juce::String (resized, 4) + ", " + juce::String (smallest) + " to " + juce::String (largest));
+        for (int i = 0; i < 400; ++i)
+            play (0);
+        check (canvas.circlesAlong (in, 600).empty(), "silence has no circles");
+
         // Painting many moving cables must stay cheap.
         for (int i = 0; i < 100; ++i)
             play (0.5f);
-        double times[3] {};
-        for (int s = 0; s < 3; ++s)
+        double times[4] {};
+        for (int s = 0; s < 4; ++s)
         {
             m.setSignalStyle ((Canvas::Signal) s);
             canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 2.0f);
@@ -498,7 +530,8 @@ private:
                 canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 2.0f);
             times[s] = (juce::Time::getMillisecondCounterHiRes() - start) / 10;
         }
-        check (times[0] < times[2] + 15, "ms per full picture with waves, dashes, plain: " + juce::String (times[0], 1) + ", " + juce::String (times[1], 1) + ", " + juce::String (times[2], 1));
+        check (juce::jmax (times[0], times[1]) < times[3] + 15, "ms per full picture with waves, circles, dashes, plain: " + juce::String (times[0], 1) + ", " + juce::String (times[1], 1)
+                                                                 + ", " + juce::String (times[2], 1) + ", " + juce::String (times[3], 1));
 
         m.newRig (0);
         auto last = e.getNodes()[0];
@@ -512,7 +545,7 @@ private:
         canvas.showAll();
         for (int i = 0; i < 30; ++i)
             play (0.01f);
-        for (int s = 0; s < 3; s += 2)
+        for (int s : { 0, 1, 3 })
         {
             m.setSignalStyle ((Canvas::Signal) s);
             const auto start = juce::Time::getMillisecondCounterHiRes();
@@ -520,7 +553,7 @@ private:
                 canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 2.0f);
             times[s] = (juce::Time::getMillisecondCounterHiRes() - start) / 10;
         }
-        check (times[0] < times[2] * 1.5 + 5, "ms with 27 blocks, with waves and plain: " + juce::String (times[0], 1) + ", " + juce::String (times[2], 1));
+        check (juce::jmax (times[0], times[1]) < times[3] * 1.5 + 5, "ms with 27 blocks, with waves, circles and plain: " + juce::String (times[0], 1) + ", " + juce::String (times[1], 1) + ", " + juce::String (times[3], 1));
 
         // The panel shows and changes the same settings as the menu.
         m.showSettings();
@@ -540,8 +573,14 @@ private:
         check (complete, "the panel has input, output and view");
         if (complete)
         {
-            check (signal->getSelectedItemIndex() == 2, "it shows the current state");
-            signal->setSelectedItemIndex (0, juce::sendNotificationSync);
+            check (signal->getSelectedItemIndex() == 3, "it shows the current state");
+            for (int i = signal->getNumItems(); --i >= 0;)      // ends with the first one, waves
+            {
+                signal->setSelectedItemIndex (i, juce::sendNotificationSync);
+                m.saveSession();
+                MainComponent next (data);
+                check ((int) canvas.getSignalStyle() == i && next.getCanvas().getSignalStyle() == canvas.getSignalStyle(), "chosen and remembered: " + signal->getText());
+            }
             shape->setSelectedItemIndex (1, juce::sendNotificationSync);
             colours->setSelectedItemIndex (1, juce::sendNotificationSync);
             check (canvas.getSignalStyle() == Canvas::Signal::waves && canvas.hasBentCables() && theme::light, "choices apply at once");
@@ -1093,7 +1132,7 @@ private:
                 m.getCanvas().showAll();
             }
         }
-        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + signalTest (m) + deviceTest (data.getChildFile ("devices"));
+        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
         std::cout << failures << " failed" << std::endl;
         setApplicationReturnValue (failures > 0 ? 1 : 0);
         quit();

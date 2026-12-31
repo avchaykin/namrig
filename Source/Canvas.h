@@ -43,12 +43,16 @@ public:
     float getZoom() const { return zoom; }
 
     /** How cables show what they carry. */
-    enum class Signal { waves, dashes, plain };
+    enum class Signal { waves, circles, dashes, plain };        // in the order of the settings
+    static constexpr const char* signalNames[] = { "waves", "circles", "dashes", "plain" };     // in the settings file
     void setSignalStyle (Signal s) { style = s; repaint(); }
     Signal getSignalStyle() const { return style; }
     /** Thickness that the wave adds to the cables of this block, this far from it (0 to 1).
         `before`: the way from the start of the chain to this block. */
     float waveAt (NodeID source, float distance, float before = 0) const;
+    /** The circles that are on a cable now. Each keeps the size of the sound it left with. */
+    struct Circle { float distance, radius; };
+    std::vector<Circle> circlesAlong (NodeID source, float length, float before = 0) const;
     bool hasSignal (NodeID source) const;
 
     //=== Used by NodeView =====================================================
@@ -142,6 +146,9 @@ private:
     juce::int64 flowCount = 0;                  // the time of the newest one
     double waveTime = 0, paintStarted = 0, paintTime = 0;
     juce::VBlankAttachment screen { this, [this] { frame (now()); } };
+    static constexpr float circleGap = waveLength / 2;
+    bool isMoving() const { return style == Signal::waves || style == Signal::circles; }
+    float loudnessAt (NodeID source, float distance) const;
     std::map<juce::uint32, float> waysBefore() const;
     static std::vector<juce::Point<float>> pointsAlong (const juce::Path&, float step);
     juce::Path wavePath (const juce::Path&, NodeID source, float before, float thickness) const;

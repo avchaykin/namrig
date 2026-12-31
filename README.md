@@ -100,7 +100,8 @@ A switch keeps its keys when others are removed.
 - **Make a block small:** double-click its title. Only its name and ports remain.
 - **Move around:** scroll to zoom, drag the background to move. The canvas has no edges.
 - **Tidy up:** `cmd L` arranges the blocks, `cmd 0` shows everything.
-- **Change the look:** `cmd B` for straight or bent cables, `cmd I` for black on white.
+- **Change the look:** `cmd B` for straight or bent cables, `cmd I` for black on white. Sound can travel along the cables
+  as [waves or circles](#cables).
 
 ## Get low latency
 
@@ -131,8 +132,16 @@ A switch keeps its keys when others are removed.
 | Disconnect | Drag the cable off its input, or click it and press delete |
 | Add signals together | Connect several cables to one port |
 
-A cable carries a stereo pair. The signal travels along it as a wave: the louder, the thicker. In `settings`, you can change this
-to a solid line that is dashed when silent, or to plain lines.
+A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides how cables show the sound:
+
+| | |
+|---|---|
+| Travelling waves | The cable is a moving wave: the louder, the thicker |
+| Travelling circles | Dots move along the cable: the louder, the larger |
+| Solid, dashed when silent | No movement |
+| Not shown | Plain lines |
+
+![Sound as circles that travel along the cables](docs/images/circles.png)
 
 ### Shortcuts
 

@@ -71,7 +71,7 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
     cables.setTitle ("Cable shape");
     cables.addItemList ({ "straight", "bent" }, 1);
     signal.setTitle ("Signal on cables");
-    signal.addItemList ({ "travelling waves", "solid, dashed when silent", "not shown" }, 1);
+    signal.addItemList ({ "travelling waves", "travelling circles", "solid, dashed when silent", "not shown" }, 1);
     for (auto* c : { &colours, &cables, &signal })
     {
         c->onChange = [this]
@@ -284,7 +284,9 @@ MainComponent::MainComponent (const File& dataFolder)
     };
     canvas.setBentCables (settings->getBoolValue ("bentCables"));
     const auto style = settings->getValue ("signal");
-    canvas.setSignalStyle (style == "dashes" ? Canvas::Signal::dashes : style == "plain" ? Canvas::Signal::plain : Canvas::Signal::waves);
+    for (int i = 0; i < juce::numElementsInArray (Canvas::signalNames); ++i)
+        if (style == Canvas::signalNames[i])
+            canvas.setSignalStyle ((Canvas::Signal) i);
     panel.onView = [this] (const ViewOptions& v)
     {
         if (v.light != theme::light)                    setLight (v.light);
@@ -663,7 +665,7 @@ void MainComponent::setBentCables (bool bent)
 void MainComponent::setSignalStyle (Canvas::Signal s)
 {
     canvas.setSignalStyle (s);
-    settings->setValue ("signal", s == Canvas::Signal::waves ? "waves" : s == Canvas::Signal::dashes ? "dashes" : "plain");
+    settings->setValue ("signal", Canvas::signalNames[(int) s]);
     refreshPanel();
 }
 
@@ -883,6 +885,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const String&)
         m.addSeparator();
         const auto style = canvas.getSignalStyle();
         item (m, waves, "Signal as travelling waves", {}, true, style == Canvas::Signal::waves);
+        item (m, circles, "Signal as travelling circles", {}, true, style == Canvas::Signal::circles);
         item (m, dashes, "Signal solid, silence dashed", {}, true, style == Canvas::Signal::dashes);
         item (m, plain, "Don't show signal on cables", {}, true, style == Canvas::Signal::plain);
     }
@@ -938,6 +941,7 @@ void MainComponent::run (int command)
         case straightCables: setBentCables (false); break;
         case bentCables:     setBentCables (true); break;
         case waves:  setSignalStyle (Canvas::Signal::waves); break;
+        case circles: setSignalStyle (Canvas::Signal::circles); break;
         case dashes: setSignalStyle (Canvas::Signal::dashes); break;
         case plain:  setSignalStyle (Canvas::Signal::plain); break;
         case preferences: showSettings(); break;

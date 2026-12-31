@@ -79,7 +79,7 @@ public:
 private:
     struct EditorWindow;
     enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, remove, arrange, showAll,
-                   invert, straightCables, bentCables, waves, dashes, plain, preferences, addFolder, firstRecent = 100 };
+                   invert, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstRecent = 100 };
 
     void timerCallback() override;
     void run (int command);

@@ -189,7 +189,7 @@ void Canvas::frame (double seconds)
     if (std::abs (seconds - waveTime) < (paintTime > 0.004 ? 0.031 : 0.0155))
         return;
     waveTime = seconds;
-    if (style != Signal::waves || ! isShowing())
+    if (! isMoving() || ! isShowing())
         return;
 
     for (auto& c : app.engine.getCables())
@@ -231,7 +231,8 @@ bool Canvas::hasSignal (NodeID source) const
     return it != flows.end() && it->second.signal;
 }
 
-float Canvas::waveAt (NodeID source, float distance, float before) const
+/** How loud the sound was that has come this far from the block. */
+float Canvas::loudnessAt (NodeID source, float distance) const
 {
     const auto it = flows.find (source.uid);
     if (it == flows.end())
@@ -239,13 +240,29 @@ float Canvas::waveAt (NodeID source, float distance, float before) const
 
     // Slightly late, so that the newest loudness is always known already.
     const auto sinceNewest = (float) (waveTime * flowRate - (double) flowCount) - 2.0f;
-    const auto loudness = it->second.at (distance / waveSpeed * (float) flowRate - sinceNewest);
+    return it->second.at (distance / waveSpeed * (float) flowRate - sinceNewest);
+}
+
+float Canvas::waveAt (NodeID source, float distance, float before) const
+{
+    const auto loudness = loudnessAt (source, distance);
     if (loudness <= 0)
         return 0;
 
     const auto moved = (float) std::fmod (waveTime * waveSpeed, (double) waveLength);
     const auto phase = (before + distance - moved) / waveLength * juce::MathConstants<float>::twoPi;
     return loudness * (0.55f + 0.45f * std::cos (phase));     // never as thin as silence in between
+}
+
+std::vector<Canvas::Circle> Canvas::circlesAlong (NodeID source, float length, float before) const
+{
+    std::vector<Circle> circles;
+    const auto first = (float) std::fmod (waveTime * waveSpeed - before, (double) circleGap);
+    for (auto d = first < 0 ? first + circleGap : first; d <= length; d += circleGap)
+        // Weak sound is visible, too. The largest circle still fits behind the port that it comes from.
+        if (const auto loudness = loudnessAt (source, d); loudness > 0)
+            circles.push_back ({ d, juce::jmin (loudness * 12, 1.6f + loudness * loudness * 3.2f) });
+    return circles;
 }
 
 /** The way from the start of the chain to each block, so that waves go on behind it. */
@@ -772,7 +789,7 @@ void Canvas::paintCables (juce::Graphics& g)
         g.strokePath (p, juce::PathStrokeType (thickness));
     };
 
-    const auto ways = style == Signal::waves ? waysBefore() : std::map<juce::uint32, float>();
+    const auto ways = isMoving() ? waysBefore() : std::map<juce::uint32, float>();
     for (auto& c : app.engine.getCables())
     {
         const auto p = pathOf (c);
@@ -789,6 +806,20 @@ void Canvas::paintCables (juce::Graphics& g)
                 g.fillPath (wavePath (p, c.src, ways.at (c.src.uid), strong ? 3.0f : 1.4f));
             else
                 line (p, strong ? 3.0f : 1.4f);
+        }
+        else if (style == Signal::circles && open)
+        {
+            line (p, strong ? 3.0f : 1.4f);
+            constexpr float step = 3;
+            const auto points = pointsAlong (p, step);
+            if (points.size() < 2)
+                continue;
+            for (auto& circle : circlesAlong (c.src, p.getLength(), ways.at (c.src.uid)))
+            {
+                const auto i = juce::jmin ((size_t) (circle.distance / step), points.size() - 2);
+                const auto on = juce::jmin (1.0f, circle.distance / step - (float) i);
+                g.fillEllipse (Rectangle<float> (circle.radius * 2, circle.radius * 2).withCentre (points[i] + (points[i + 1] - points[i]) * on));
+            }
         }
         else if (strong || style != Signal::dashes || (open && hasSignal (c.src)))
         {
