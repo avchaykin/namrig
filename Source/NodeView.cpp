@@ -1,0 +1,1011 @@
+#include "NodeView.h"
+#include "Canvas.h"
+
+using juce::Rectangle;
+using juce::String;
+using theme::utf;
+
+static constexpr int headerHeight = 26;
+
+template <typename C, typename... Args>
+C& NodeView::make (Args&&... args)
+{
+    auto* c = new C (std::forward<Args> (args)...);
+    owned.add (c);
+    addAndMakeVisible (c);
+    return *c;
+}
+
+NodeView::NodeView (App& a, Canvas& c, NodeID nodeId, NodeID boardId) : id (nodeId), board (boardId), app (a), canvas (c)
+{
+    setWantsKeyboardFocus (false);
+
+    close.setButtonText (utf ("×"));
+    close.setTitle ("Remove block");
+    close.setTooltip ("Remove");
+    close.getProperties().set ("plain", true);
+    close.onClick = [this] { canvas.removeNode (id); };
+    addAndMakeVisible (close);
+
+    power.setTitle ("Bypass");
+    power.getProperties().set ("plain", true);
+    power.onClick = [this]
+    {
+        if (auto* p = proc())
+        {
+            app.engine.beginEdit();
+            p->bypassed = ! p->bypassed;
+            app.engine.syncBoards();
+            canvas.refreshNodes();
+            canvas.edited();
+        }
+    };
+    addAndMakeVisible (power);
+
+    const auto button = [this] (juce::TextButton& b, const char* text, const char* tip, std::function<void()> action)
+    {
+        b.setButtonText (utf (text));
+        b.setTitle (tip);
+        b.setTooltip (tip);
+        b.getProperties().set ("plain", true);
+        b.onClick = std::move (action);
+        addAndMakeVisible (b);
+    };
+    if (proc()->kind == "board")
+        button (direction, "→", "Direction", [this] { canvas.toggleVertical (id); });
+    if (isPedal())
+    {
+        button (change, "…", "Change effect", [this] { canvas.showPedalMenu (board, 0, id, &change); });
+        button (moveLeft, "←", "Move left", [this] { canvas.movePedal (id, -1); });
+        button (moveRight, "→", "Move right", [this] { canvas.movePedal (id, 1); });
+    }
+    addAndMakeVisible (meter);
+
+    build();
+    refresh();
+}
+
+ParamSlider& NodeView::slider (const char* name)
+{
+    auto& s = make<ParamSlider> (*proc()->param (name));
+    s.beforeEdit = [this] { app.engine.beginEdit(); };
+    s.afterEdit = [this] { canvas.edited(); };
+    sliders.push_back (&s);
+    return s;
+}
+
+juce::ToggleButton& NodeView::toggle (const char* name, const String& label)
+{
+    auto& b = make<juce::ToggleButton> (label);
+    b.getProperties().set ("param", name);
+    b.onClick = [this, &b, n = String (name)]
+    {
+        if (auto* p = proc())
+        {
+            app.engine.beginEdit();
+            p->param (n)->value = b.getToggleState() ? 1.0f : 0.0f;
+            canvas.edited();
+        }
+    };
+    toggles.add (&b);
+    return b;
+}
+
+juce::ComboBox& NodeView::choice (const char* name)
+{
+    auto& box = make<juce::ComboBox>();
+    box.setTitle (proc()->param (name)->name);
+    box.addItemList (proc()->param (name)->choices, 1);
+    box.getProperties().set ("param", name);
+    box.onChange = [this, &box, n = String (name)]
+    {
+        if (auto* p = proc())
+        {
+            app.engine.beginEdit();
+            p->param (n)->value = (float) box.getSelectedItemIndex();
+            refresh();
+            canvas.edited();
+        }
+    };
+    return box;
+}
+
+/** Declares the rows of controls for this kind of block. */
+void NodeView::build()
+{
+    auto* p = proc();
+    const auto one = [] (juce::Component& c) { return Row { { { &c, 0 } }, {}, -1, 0 }; };
+
+    const auto fileRow = [&] (bool impulse)
+    {
+        auto& previous = make<juce::TextButton> (utf ("←"));
+        auto& name = make<juce::TextButton> ("choose");
+        auto& next = make<juce::TextButton> (utf ("→"));
+        previous.setTooltip ("Previous file in this folder");
+        next.setTooltip ("Next file in this folder");
+        name.setTooltip ("Choose from the library");
+        previous.onClick = [this] { step (-1); };
+        next.onClick = [this] { step (1); };
+        name.onClick = [this, impulse] { showFileMenu (impulse); };
+        fileButton = &name;
+        rows.push_back ({ { { &previous, 24 }, { &name, 0 }, { &next, 24 } }, {}, -1, 6 });
+    };
+
+    if (p->kind == "input" || p->kind == "output")
+    {
+        const bool isInput = p->kind == "input";
+        if (! isInput)
+        {
+            device = &make<juce::ComboBox>();
+            device->setTitle ("Output device");
+            device->onChange = [this]
+            {
+                if (auto* out = dynamic_cast<OutputProcessor*> (proc()))
+                {
+                    app.engine.beginEdit();
+                    const auto index = device->getSelectedItemIndex();
+                    out->device = index <= 0 ? String() : device->getItemText (index);
+                    app.host.syncOutputs();
+                    app.engine.routingChanged();
+                    refresh();
+                    canvas.edited();
+                }
+            };
+            rows.push_back ({ { { device, 0 } }, "device", -1, 4 });
+        }
+
+        left = &make<juce::ComboBox>();
+        right = &make<juce::ComboBox>();
+        left->setTitle (isInput ? "Left source" : "Left goes to");
+        right->setTitle (isInput ? "Right source" : "Right goes to");
+        for (auto* box : { left, right })
+            box->onChange = [this, box]
+            {
+                if (auto* in = dynamic_cast<InputProcessor*> (proc()))
+                    channelChosen (*box, box == left ? in->left : in->right);
+                else if (auto* out = dynamic_cast<OutputProcessor*> (proc()))
+                    channelChosen (*box, box == left ? out->left : out->right);
+            };
+        // An output has a port of its own for each side, besides the stereo one on top.
+        rows.push_back ({ { { left, 0 } }, isInput ? utf ("L ←") : utf ("L →"), isInput ? -1 : 1, 4 });
+        rows.push_back ({ { { right, 0 } }, isInput ? utf ("R ←") : utf ("R →"), isInput ? -1 : 2, 6 });
+        rows.push_back (one (slider ("level")));
+        if (! isInput)
+            rows.push_back (one (toggle ("mono", "Mono sum")));
+    }
+    else if (p->kind == "nam")
+    {
+        fileRow (false);
+        rows.push_back (one (slider ("input")));
+        rows.push_back (one (slider ("output")));
+        size = &choice ("size");
+        size->setTooltip ("Lite uses less CPU. Only for captures that contain several sizes.");
+        rows.push_back ({ { { &toggle ("normalise", "Normalize"), 104 }, { &toggle ("stereo", "Stereo"), 78 }, { size, 0 } }, {}, -1, 0 });
+        toggles[0]->setTooltip ("Plays every capture equally loud");
+        toggles[1]->setTooltip ("Processes left and right separately (twice the CPU)");
+    }
+    else if (p->kind == "cab")
+    {
+        fileRow (true);
+        for (auto* n : { "low", "high", "level" })
+            rows.push_back (one (slider (n)));
+    }
+    else if (p->kind == "plugin")
+    {
+        openButton = &make<juce::TextButton> ("Open editor");
+        openButton->onClick = [this]
+        {
+            auto* plugin = dynamic_cast<PluginProcessor*> (proc());
+            if (plugin == nullptr)
+                return;
+            if (plugin->getInstance() != nullptr)
+                app.openEditor (id);
+            else
+                juce::MessageManager::callAsync ([&a = app, n = id]     // replaces this view
+                {
+                    if (! a.engine.reload (n))
+                        if (auto* q = a.engine.get (n))
+                            a.say (q->displayName() + ": " + q->errorText());
+                });
+        };
+        rows.push_back (one (*openButton));
+    }
+    else if (p->kind == "split")
+    {
+        rows.push_back ({ { { &choice ("mode"), 0 } }, {}, -1, 6 });
+        size = dynamic_cast<juce::ComboBox*> (owned.getLast());
+        for (auto* n : { "a", "b", "freq" })
+            rows.push_back (one (slider (n)));
+        for (size_t i = 0; i < 2; ++i)
+        {
+            rows[i + 1].port = (int) i;
+            rows[i + 1].output = true;
+        }
+    }
+    else if (auto* sw = dynamic_cast<SwitchProcessor*> (p))
+    {
+        for (int i = 0; i < SwitchProcessor::positions; ++i)
+        {
+            auto& b = make<juce::TextButton>();
+            b.onClick = [this, i] { canvas.setSwitch (id, i); };
+            positions.add (&b);
+            rows.push_back ({ { { &b, 0 } }, {}, i, 4, ! sw->choosesInput });
+        }
+    }
+    else if (p->kind.startsWith ("mix"))
+    {
+        for (int i = 1; i <= p->numInPorts; ++i)
+        {
+            const String n (i);
+            rows.push_back (one (slider (("level" + n).toRawUTF8())));
+            rows.back().port = i - 1;
+            rows.push_back ({ { { &slider (("pan" + n).toRawUTF8()), 0 } }, {}, -1, 0 });
+            rows.push_back ({ { { &toggle (("invert" + n).toRawUTF8(), "Invert phase"), 0 } }, {}, -1, 6 });
+        }
+        rows.push_back (one (slider ("master")));
+    }
+    else if (p->kind == "board")
+    {
+        layoutPedals ({});
+        return;
+    }
+    else
+    {
+        for (auto& q : p->params)
+            rows.push_back (one (slider (q->id.toRawUTF8())));
+    }
+
+    int height = headerHeight + 18 + 8;         // info line
+    for (auto& r : rows)
+        height += rowHeight + 2 + r.gap;
+    height += rowHeight + 6;                    // meter
+    expandedHeight = height;
+    setSize (cardWidth + overhang * 2, height);
+}
+
+//==============================================================================
+int NodeView::cardWidthFor (const Engine& e, NodeID id)
+{
+    if (e.isCollapsed (id))
+        return collapsedWidth;
+
+    const auto pedals = e.getPedals (id);
+    if (pedals.empty())
+        return cardWidth;
+    int sum = plusSize, widest = 0;
+    for (auto pedal : pedals)
+    {
+        const auto w = cardWidthFor (e, pedal);
+        sum += w + plusSize;
+        widest = juce::jmax (widest, w);
+    }
+    return boardMargin * 2 + (e.isVertical (id) ? widest : sum);
+}
+
+void NodeView::setCollapsed (bool shouldBe)
+{
+    if (collapsed == shouldBe)
+        return;
+    collapsed = shouldBe;
+    for (auto* c : getChildren())
+        c->setVisible (! collapsed);
+
+    const auto* p = proc();
+    if (collapsed && p != nullptr)
+        setSize (collapsedWidth + overhang * 2,
+                 headerHeight + portPitch * (isPedal() ? 0 : juce::jmax (0, juce::jmax (p->numInPorts, p->numOutPorts) - 1)));
+    else if (expandedHeight > 0)        // a board is laid out by layoutPedals
+        setSize (cardWidth + overhang * 2, expandedHeight);
+    resized();
+    repaint();
+}
+
+//==============================================================================
+void NodeView::layoutPedals (const std::vector<NodeView*>& list)
+{
+    pedals = list;
+    if (collapsed)
+    {
+        for (auto* v : pedals)
+            v->setVisible (false);
+        return;
+    }
+    const auto count = (int) pedals.size();
+    const auto top = headerHeight + boardMargin;
+
+    while (plus.size() <= count)
+    {
+        const auto slot = plus.size();
+        auto* b = plus.add (new juce::TextButton());
+        b->setTitle ("Add effect");
+        b->setTooltip ("Add effect here");
+        b->onClick = [this, slot, b] { canvas.showPedalMenu (id, slot, {}, b); };
+        addAndMakeVisible (b);
+    }
+    for (int i = 0; i < plus.size(); ++i)
+    {
+        plus[i]->setVisible (i <= count);
+        plus[i]->setButtonText (count == 0 ? "+ add effect" : "+");
+    }
+
+    // The board is exactly as large as its contents.
+    const auto width = cardWidthFor (app.engine, id);
+    auto x = overhang + boardMargin, y = top;
+    int height = 0;
+
+    if (count == 0)
+    {
+        plus[0]->setBounds (x, y, width - boardMargin * 2, 24);
+        height = 24;
+    }
+    else if (vertical)
+    {
+        for (int i = 0; i <= count; ++i)
+        {
+            plus[i]->setBounds (overhang + width / 2 - 14, y + 3, 28, plusSize - 6);
+            y += plusSize;
+            if (i < count)
+            {
+                auto& v = *pedals[(size_t) i];
+                v.setVisible (true);
+                v.setTopLeftPosition ((width - v.card().getWidth()) / 2, y);
+                y += v.getHeight();
+            }
+        }
+        height = y - top;
+    }
+    else
+    {
+        for (int i = 0; i <= count; ++i)
+        {
+            plus[i]->setBounds (x + 2, top + 3, plusSize - 4, headerHeight - 6);
+            x += plusSize;
+            if (i < count)
+            {
+                auto& v = *pedals[(size_t) i];
+                v.setVisible (true);
+                v.setTopLeftPosition (x - overhang, top);
+                height = juce::jmax (height, v.getHeight());
+                x += v.card().getWidth();
+            }
+        }
+    }
+    setSize (width + overhang * 2, top + height + boardMargin);
+    resized();
+}
+
+int NodeView::slotAt (juce::Point<int> at, NodeID except) const
+{
+    if (collapsed)      // the pedals have no place now
+        return (int) pedals.size();
+    int slot = 0;
+    for (auto* v : pedals)
+        if (const auto centre = v->getBounds().getCentre(); v->id != except && (vertical ? centre.y < at.y : centre.x < at.x))
+            ++slot;
+    return slot;
+}
+
+void NodeView::resized()
+{
+    if (collapsed)
+        return;
+    auto header = card().removeFromTop (headerHeight).reduced (3);
+    if (! isPedal())
+        header.removeFromRight (8);     // keep clear of the output port
+    close.setBounds (header.removeFromRight (20));
+    power.setBounds (header.removeFromRight (20));
+    if (isPedal())
+        for (auto* b : { &moveRight, &moveLeft, &change })
+            b->setBounds (header.removeFromRight (20));
+
+    if (auto* p = proc(); p != nullptr && p->kind == "board")
+    {
+        direction.setBounds (header.removeFromRight (20));
+        return;     // no meter: every pedal has one
+    }
+
+    auto area = card().reduced (margin, 0).withTrimmedTop (headerHeight + 22);
+    for (auto& r : rows)
+    {
+        auto line = area.removeFromTop (rowHeight);
+        area.removeFromTop (2 + r.gap);
+        if (r.label.isNotEmpty())
+            line.removeFromLeft (r.label == "device" ? 56 : 34);
+
+        int fixed = 0, flexible = 0;
+        for (auto& [c, w] : r.items)
+        {
+            fixed += w;
+            flexible += w == 0 ? 1 : 0;
+        }
+        const auto spacing = 6 * ((int) r.items.size() - 1);
+        const auto each = flexible > 0 ? (line.getWidth() - fixed - spacing) / flexible : 0;
+        for (auto& [c, w] : r.items)
+        {
+            c->setBounds (line.removeFromLeft (w == 0 ? each : w));
+            line.removeFromLeft (6);
+        }
+    }
+    meter.setBounds (area.removeFromTop (rowHeight));
+}
+
+//==============================================================================
+void NodeView::fillChannels (juce::ComboBox& box, const juce::StringArray& names, int current)
+{
+    box.clear (juce::dontSendNotification);
+    box.addItem ("none", 1);
+    for (int i = 0; i < names.size(); ++i)
+    {
+        // "1" or "Input 1" is as useful as it gets; repeat the number only if it's missing.
+        const String number (i + 1);
+        box.addItem (names[i].contains (number) ? names[i] : number + "  " + names[i], i + 2);
+    }
+    if (current >= names.size())
+        box.addItem (String (current + 1) + " (missing)", current + 2);
+    box.setSelectedId (current + 2, juce::dontSendNotification);
+}
+
+void NodeView::channelChosen (juce::ComboBox& box, int& target)
+{
+    if (box.getSelectedId() <= 0)
+        return;
+    app.engine.beginEdit();
+    target = box.getSelectedId() - 2;
+    app.engine.routingChanged();
+    canvas.edited();
+}
+
+void NodeView::refresh()
+{
+    auto* p = proc();
+    if (p == nullptr)
+        return;
+
+    for (auto* s : sliders)
+        s->refresh();
+    for (auto* t : toggles)
+        t->setToggleState (p->param (t->getProperties()["param"].toString())->on(), juce::dontSendNotification);
+
+    power.setVisible (p->bypassMode != RigProcessor::Bypass::none);
+    power.setButtonText (p->bypassed ? utf ("○") : utf ("●"));
+    const bool mutes = p->bypassMode == RigProcessor::Bypass::mute;
+    power.setTooltip (mutes ? (p->bypassed ? "Muted: click to play" : "Click to mute")
+                            : (p->bypassed ? "Bypassed: click to switch on" : "Click to bypass"));
+
+    for (auto* c : owned)
+        c->setAlpha (p->isOff() ? 0.45f : 1.0f);
+    if (isPedal())
+    {
+        const auto index = app.engine.pedalIndex (id);
+        vertical = app.engine.isVertical (board);
+        moveLeft.setButtonText (vertical ? utf ("↑") : utf ("←"));
+        moveRight.setButtonText (vertical ? utf ("↓") : utf ("→"));
+        moveLeft.setTooltip (vertical ? "Move up" : "Move left");
+        moveRight.setTooltip (vertical ? "Move down" : "Move right");
+        moveLeft.setEnabled (index > 0);
+        moveRight.setEnabled (index + 1 < (int) app.engine.getPedals (board).size());
+    }
+
+    const auto previousInfo = info, previousError = error;
+    String tip;
+    error = p->errorText();
+    info.clear();
+
+    if (auto* in = dynamic_cast<InputProcessor*> (p))
+    {
+        fillChannels (*left, app.host.inputChannels(), in->left);
+        fillChannels (*right, app.host.inputChannels(), in->right);
+        info = app.host.getSetup().inputDeviceName;
+        if (info.isEmpty())
+            info = "no input device";
+    }
+    else if (auto* out = dynamic_cast<OutputProcessor*> (p))
+    {
+        const auto main = app.host.getSetup().outputDeviceName;
+        device->clear (juce::dontSendNotification);
+        device->addItem ("main", 1);
+        int i = 2, chosen = 1;
+        for (auto& name : app.host.outputDevices())
+        {
+            if (name == main)
+                continue;
+            device->addItem (name, i);
+            if (name == out->device)
+                chosen = i;
+            ++i;
+        }
+        if (out->device.isNotEmpty() && out->device != main && chosen == 1)
+        {
+            device->addItem (out->device, i);
+            chosen = i;
+        }
+        device->setSelectedId (chosen, juce::dontSendNotification);
+
+        fillChannels (*left, app.host.outputChannels (out->device), out->left);
+        fillChannels (*right, app.host.outputChannels (out->device), out->right);
+        info = out->device.isEmpty() || out->device == main ? main : out->device;
+        if (info.isEmpty())
+            info = "no output device";
+        error = app.host.outputError (out->device);
+    }
+    else if (auto* nam = dynamic_cast<NamProcessor*> (p))
+    {
+        info = nam->isLoading() ? "loading..." : nam->hasModel() ? nam->infoText() : "no capture loaded";
+        size->setVisible (nam->canChangeSize());
+        size->setSelectedItemIndex ((int) p->param ("size")->get(), juce::dontSendNotification);
+        fileButton->setButtonText (nam->getFile() == juce::File() ? "choose capture"
+                                                                  : theme::shorten (nam->displayName(), 25));
+    }
+    else if (auto* cab = dynamic_cast<CabProcessor*> (p))
+    {
+        info = cab->file == juce::File() ? "no impulse response loaded" : "impulse response";
+        fileButton->setButtonText (cab->file == juce::File() ? "choose file" : theme::shorten (cab->displayName(), 25));
+    }
+    else if (auto* plugin = dynamic_cast<PluginProcessor*> (p))
+    {
+        info = plugin->description.manufacturerName + " / "
+             + (plugin->description.pluginFormatName == "AudioUnit" ? "AU" : plugin->description.pluginFormatName);
+        openButton->setButtonText (plugin->getInstance() != nullptr ? "Open editor" : "Load plugin");
+    }
+    else if (p->kind == "split")
+    {
+        size->setSelectedItemIndex ((int) p->param ("mode")->get(), juce::dontSendNotification);
+        sliders.back()->setVisible (p->param ("mode")->get() > 1.5f);
+        info = "one signal, two paths";
+    }
+    else if (p->kind.startsWith ("mix"))
+        info = "joins " + String (p->numInPorts) + " paths";
+    else if (auto* sw = dynamic_cast<SwitchProcessor*> (p))
+    {
+        const auto keys = app.engine.switchKeys (id);
+        for (int i = 0; i < positions.size(); ++i)
+        {
+            const auto key = keys.substring (i, i + 1);
+            positions[i]->setTooltip (key.isEmpty() ? String() : "Key " + key);
+            positions[i]->setButtonText ((key.isEmpty() ? String ("-") : key) + "  " + theme::shorten (neighbourAt (sw->choosesInput, i), 27));
+            positions[i]->setToggleState (i == sw->position(), juce::dontSendNotification);
+        }
+        info = keys.isEmpty() ? String ("one at a time: click")
+                              : "one at a time: click, or keys " + keys.substring (0, 1) + "-" + keys.getLastCharacters (1);
+    }
+    else if (p->kind == "board")
+    {
+        const auto count = app.engine.getPedals (id).size();
+        vertical = app.engine.isVertical (id);
+        direction.setButtonText (vertical ? utf ("↓") : utf ("→"));
+        direction.setTooltip (vertical ? "In a column. Click for a row" : "In a row. Click for a column");
+        tip = String (count) + (count == 1 ? " effect" : " effects");
+    }
+    else if (p->kind == "gate")
+        info = "silences hum between notes";
+
+    if (collapsed)      // some of the lines above show controls
+        for (auto* c : getChildren())
+            c->setVisible (false);
+    setTooltip (error.isNotEmpty() ? error : tip);
+    if (info != previousInfo || error != previousError)
+        repaint();
+    else
+        repaint (collapsed ? getLocalBounds() : card().removeFromTop (headerHeight));
+}
+
+void NodeView::updateMeters()
+{
+    auto* p = proc();
+    if (p == nullptr)
+        return;
+
+    peak = p->outPeak.exchange (0);
+    if (! pedals.empty())
+        peak = pedals.back()->lastPeak();       // what leaves the board
+    shownOut = juce::jmax (peak, shownOut * 0.85f);
+    p->inPeak = 0;
+    meter.update (peak);
+
+    if (auto* out = dynamic_cast<OutputProcessor*> (p))
+    {
+        limitFrames = out->limiting.exchange (false) ? 20 : juce::jmax (0, limitFrames - 1);
+        meter.setLabel (limitFrames > 0 ? "LIM" : "out");
+    }
+}
+
+void NodeView::setSelected (bool s)
+{
+    if (selected != s)
+    {
+        selected = s;
+        // The header is inverted while selected, so its buttons need the other colour.
+        for (auto* b : { &close, &power, &change, &moveLeft, &moveRight, &direction })
+            b->getProperties().set ("inverted", s);
+        repaint();
+    }
+}
+
+//==============================================================================
+int NodeView::portY (bool input, int port) const
+{
+    if (collapsed)
+        return headerHeight / 2 + port * portPitch;
+    for (auto& r : rows)
+        if (r.port == port && r.output != input)
+            return r.items[0].first->getBounds().getCentreY();
+
+    return headerHeight / 2;
+}
+
+/** What is connected there, in a few words. */
+String NodeView::neighbourAt (bool input, int port) const
+{
+    for (auto& c : app.engine.getCables())
+    {
+        if (input ? c.dst != id || c.dstPort != port : c.src != id || c.srcPort != port)
+            continue;
+
+        const auto channels = [] (int l, int r)
+        {
+            const auto name = [] (int n) { return n < 0 ? String ("-") : String (n + 1); };
+            return l == r ? name (l) : name (l) + "/" + name (r);
+        };
+        const auto* p = app.engine.get (input ? c.src : c.dst);
+        if (auto* in = dynamic_cast<const InputProcessor*> (p))
+            return "input " + channels (in->left, in->right);
+        if (auto* out = dynamic_cast<const OutputProcessor*> (p))
+            return (out->device.isEmpty() ? String ("output") : out->device) + " "
+                 + channels (c.dstPort == 2 ? out->right : out->left, c.dstPort == 1 ? out->left : out->right);
+        if (p != nullptr)
+            return p->displayName();
+    }
+    return "-";
+}
+
+juce::Point<int> NodeView::portPosition (bool input, int port) const
+{
+    return getPosition() + juce::Point<int> (input ? overhang : getWidth() - overhang, portY (input, port));
+}
+
+int NodeView::portAt (juce::Point<int> local, bool input) const
+{
+    auto* p = proc();
+    if (p == nullptr || isPedal())
+        return -1;
+    int nearest = -1, best = 13;
+    for (int i = 0; i < (input ? p->numInPorts : p->numOutPorts); ++i)
+        if (const auto d = local.getDistanceFrom ({ input ? overhang : getWidth() - overhang, portY (input, i) }); d < best)
+        {
+            nearest = i;
+            best = d;
+        }
+    return nearest;
+}
+
+/** Tells apart the ports of a collapsed block; empty if there is only one. */
+String NodeView::portLabel (bool input, int port) const
+{
+    const auto* p = proc();
+    if (isPedal() || (input ? p->numInPorts : p->numOutPorts) < 2)
+        return {};
+    if (p->kind == "output")
+        return port == 0 ? "LR" : port == 1 ? "L" : "R";
+    if (p->kind == "split")
+        return port == 0 ? "A" : "B";
+    if (dynamic_cast<const SwitchProcessor*> (p) != nullptr)
+    {
+        const auto keys = app.engine.switchKeys (id);
+        return keys.isEmpty() ? String ("-") : keys.substring (port, port + 1);
+    }
+    return String (port + 1);
+}
+
+void NodeView::paintCollapsed (juce::Graphics& g)
+{
+    auto* p = proc();
+    const auto c = card();
+    const auto ink = selected ? theme::paper() : theme::ink();
+    const auto dim = ink.withAlpha (0.5f);
+    if (selected)
+    {
+        g.setColour (theme::ink());
+        g.fillRoundedRectangle (c.toFloat().reduced (0.5f), theme::radius);
+    }
+    g.setColour (theme::ink());
+    theme::frame (g, c, selected);
+
+    auto text = c.reduced (margin, 0);
+    const auto* sw = dynamic_cast<SwitchProcessor*> (p);
+    for (const bool input : { true, false })
+    {
+        int widest = 0;
+        for (int i = 0; i < (input ? p->numInPorts : p->numOutPorts); ++i)
+        {
+            const auto label = portLabel (input, i);
+            const juce::Rectangle<int> row (c.getX(), portY (input, i) - portPitch / 2, c.getWidth(), portPitch);
+            const bool chosen = sw != nullptr && sw->position() == i;
+            g.setColour (sw == nullptr || chosen ? ink : dim);
+            if (input)
+                theme::text (g, label, (float) text.getX(), row, theme::fontSize, chosen);
+            else
+                theme::textRight (g, label, (float) text.getRight(), row);
+            widest = juce::jmax (widest, label.length());
+        }
+        if (widest > 0)
+        {
+            const auto w = juce::roundToInt (theme::cell() * (float) (widest + 1));
+            input ? text.removeFromLeft (w) : text.removeFromRight (w);
+        }
+    }
+
+    // The file is more telling than "NAM". A block that is off has a dim name.
+    const auto name = (error.isNotEmpty() ? "! " : "") + (p->kind == "nam" || p->kind == "cab" ? p->displayName() : p->displayName().toUpperCase());
+    g.setColour (p->isOff() ? dim : ink);
+    theme::text (g, theme::shorten (name, (int) ((float) text.getWidth() / theme::cell())), (float) text.getX(), text, theme::fontSize, true);
+}
+
+void NodeView::paint (juce::Graphics& g)
+{
+    auto* p = proc();
+    if (p == nullptr)
+        return;
+
+    const auto c = card();
+    const auto f = c.toFloat().reduced (0.5f);
+    g.setColour (theme::paper());
+    g.fillRoundedRectangle (f, theme::radius);
+
+    const auto header = c.withHeight (headerHeight);
+    if (collapsed)
+    {
+        paintCollapsed (g);
+    }
+    else
+    {
+        if (selected)
+        {
+            juce::Path top;
+            top.addRoundedRectangle (f.getX(), f.getY(), f.getWidth(), (float) headerHeight, theme::radius, theme::radius, true, true, false, false);
+            g.setColour (theme::ink());
+            g.fillPath (top);
+        }
+
+        g.setColour (selected ? theme::paper() : theme::ink());
+        const auto name = p->kind == "nam" ? String ("NAM") : p->kind == "cab" ? String ("CAB") : p->displayName().toUpperCase();
+        theme::text (g, theme::shorten (name, isPedal() ? 19 : 27), (float) c.getX() + margin, header, theme::fontSize, true);
+
+        g.setColour (theme::ink());
+        g.fillRect (c.getX(), headerHeight, c.getWidth(), 1);
+        theme::frame (g, c, selected);
+
+        const auto line = c.reduced (margin, 0).withY (headerHeight + 3).withHeight (18);
+        g.setColour (error.isEmpty() ? theme::dim() : theme::ink());
+        theme::text (g, theme::shorten (error.isEmpty() ? info : "! " + error, 35), (float) line.getX(), line);
+
+        g.setColour (theme::dim());
+        for (auto& r : rows)
+            if (r.label.isNotEmpty())
+                theme::text (g, r.label, (float) line.getX(), r.items[0].first->getBounds());
+
+    }
+
+    if (! pedals.empty() && ! collapsed)
+    {
+        // The signal runs through the row: ──[+]──[pedal]──[+]──
+        g.setColour (theme::ink());
+        if (vertical)
+            g.fillRect (c.getCentreX(), headerHeight, 1, c.getHeight() - headerHeight);
+        else
+            g.fillRect (c.getX(), plus[0]->getBounds().getCentreY(), c.getWidth(), 1);
+        g.setColour (theme::paper());
+        for (auto* b : plus)
+            if (b->isVisible())
+                g.fillRect (b->getBounds());
+    }
+
+    if (isPedal())
+        return;
+    for (const bool input : { true, false })
+        for (int i = 0; i < (input ? p->numInPorts : p->numOutPorts); ++i)
+        {
+            const auto at = juce::Point<int> (input ? overhang : getWidth() - overhang, portY (input, i)).toFloat();
+            const bool hover = hoverPort == i && hoverIsInput == input;
+            const auto r = (float) portRadius + (hover ? 2.0f : 0.0f);
+            const auto dot = Rectangle<float> (r * 2, r * 2).withCentre (at);
+            const bool used = canvas.isPortUsed (id, input, i);
+            g.setColour (used || hover ? theme::ink() : theme::paper());
+            g.fillEllipse (dot);
+            g.setColour (theme::ink());
+            g.drawEllipse (dot, 1.0f);
+        }
+}
+
+//==============================================================================
+void NodeView::mouseMove (const juce::MouseEvent& e)
+{
+    const auto out = portAt (e.getPosition(), false), in = portAt (e.getPosition(), true);
+    const auto port = out >= 0 ? out : in;
+    if (port != hoverPort || hoverIsInput != (out < 0))
+    {
+        hoverPort = port;
+        hoverIsInput = out < 0;
+        setMouseCursor (port >= 0 ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
+void NodeView::mouseExit (const juce::MouseEvent&)
+{
+    if (hoverPort >= 0)
+    {
+        hoverPort = -1;
+        repaint();
+    }
+}
+
+void NodeView::mouseDown (const juce::MouseEvent& e)
+{
+    dragging = draggingCable = false;
+    previousPress = lastPress;
+    lastPress = e.eventTime;
+    canvas.select (id);
+    beginDragAutoRepeat (16);       // keeps scrolling while the pointer rests at the edge
+
+    if (e.mods.isPopupMenu())
+    {
+        canvas.showNodeMenu (id);
+        return;
+    }
+
+    const auto out = portAt (e.getPosition(), false), in = portAt (e.getPosition(), true);
+    if (out >= 0 || in >= 0)
+    {
+        draggingCable = true;
+        canvas.startCable (id, out < 0, out >= 0 ? out : in);
+        return;
+    }
+    grabbedAt = e.getPosition();
+}
+
+void NodeView::mouseDrag (const juce::MouseEvent& e)
+{
+    const auto pointer = e.getEventRelativeTo (&canvas).getPosition();
+
+    if (draggingCable)
+    {
+        canvas.follow (pointer);
+        canvas.moveCable (canvas.toSurface (pointer));
+        return;
+    }
+    if (e.mods.isPopupMenu() || (! dragging && (float) e.getDistanceFromDragStart() * canvas.getZoom() < 4))
+        return;
+    if (isPedal())      // dragging along the row changes the order
+    {
+        canvas.follow (pointer);
+        const auto* row = dynamic_cast<NodeView*> (getParentComponent());
+        const auto slot = row->slotAt (canvas.toSurface (pointer) - row->getPosition(), id);
+        if (slot != app.engine.pedalIndex (id))
+        {
+            if (! dragging)
+                app.engine.beginEdit();
+            dragging = true;
+            app.engine.movePedal (id, slot);
+        }
+        return;
+    }
+    if (! dragging)
+    {
+        dragging = true;
+        app.engine.beginEdit();
+    }
+
+    // Keep the grabbed point under the mouse. Not e.getMouseDownPosition(): that is relative
+    // to where the block is now, so it changes while the block moves.
+    canvas.follow (pointer);
+    canvas.moveNode (*this, canvas.toSurface (pointer) - grabbedAt);
+}
+
+void NodeView::mouseUp (const juce::MouseEvent& e)
+{
+    if (draggingCable)
+        canvas.finishCable (getPosition() + e.getPosition());
+    else if (dragging)
+        canvas.edited();
+    dragging = draggingCable = false;
+}
+
+void NodeView::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    // JUCE also reports the third click, and clicks that began on something else, such as a
+    // button after which this block moved under the pointer.
+    if (previousPress == juce::Time() || (lastPress - previousPress).inMilliseconds() > juce::MouseEvent::getDoubleClickTimeout())
+        return;
+    lastPress = {};
+    if ((collapsed || e.y < headerHeight) && portAt (e.getPosition(), true) < 0 && portAt (e.getPosition(), false) < 0)
+        canvas.toggleCollapsed (id);
+}
+
+//==============================================================================
+void NodeView::loadFile (const juce::File& f)
+{
+    app.engine.beginEdit();
+    if (auto* nam = dynamic_cast<NamProcessor*> (proc()))
+        nam->load (f);
+    else if (auto* cab = dynamic_cast<CabProcessor*> (proc()))
+        cab->load (f);
+    refresh();
+    canvas.edited();
+}
+
+void NodeView::step (int direction)
+{
+    auto* nam = dynamic_cast<NamProcessor*> (proc());
+    auto* cab = dynamic_cast<CabProcessor*> (proc());
+    const auto current = nam != nullptr ? nam->getFile() : cab != nullptr ? cab->file : juce::File();
+    const auto files = app.library.siblingsOf (current);
+
+    if (files.empty())
+    {
+        app.say ("Nothing to step through: add this file's folder to the library, or choose a file first");
+        return;
+    }
+
+    const auto it = std::find (files.begin(), files.end(), current);
+    const auto n = (int) files.size();
+    const auto at = it == files.end() ? 0 : ((int) (it - files.begin()) + direction + n) % n;
+    loadFile (files[(size_t) at]);
+}
+
+void NodeView::showFileMenu (bool impulse)
+{
+    juce::PopupMenu menu, folder;
+    String title;
+    std::vector<juce::File> files;
+    int folders = 0;
+    const auto entries = app.library.getEntries();
+    const auto current = dynamic_cast<NamProcessor*> (proc()) != nullptr ? dynamic_cast<NamProcessor*> (proc())->getFile()
+                                                                         : dynamic_cast<CabProcessor*> (proc())->file;
+    const auto flush = [&]
+    {
+        if (folder.getNumItems() > 0)
+        {
+            menu.addSubMenu (title, folder);
+            ++folders;
+        }
+        folder.clear();
+    };
+
+    for (auto& e : entries)
+    {
+        if (e.isImpulse != impulse)
+            continue;
+        if (e.folder != title)
+        {
+            flush();
+            title = e.folder;
+        }
+        files.push_back (e.file);
+        folder.addItem ((int) files.size(), e.name, true, e.file == current);
+    }
+
+    if (folders == 0 && folder.getNumItems() > 0)
+        menu = folder;      // a single folder needs no submenu
+    else
+        flush();
+
+    if (files.empty())
+        menu.addItem (-2, "library is empty: add a folder on the left", false);
+    menu.addSeparator();
+    menu.addItem (-1, "Browse...");
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (fileButton).withMaximumNumColumns (1),
+                        [safe = SafePointer<NodeView> (this), files, impulse] (int chosen)
+    {
+        if (safe == nullptr || chosen == 0)
+            return;
+        if (chosen > 0)
+            safe->loadFile (files[(size_t) chosen - 1]);
+        else
+            safe->canvas.browse (impulse, [safe] (const juce::File& f)
+            {
+                if (safe != nullptr)
+                    safe->loadFile (f);
+            });
+    });
+}

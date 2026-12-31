@@ -1,0 +1,107 @@
+#pragma once
+
+#include "App.h"
+
+class Canvas;
+
+/** One block on the canvas: a framed card with its controls and ports. */
+class NodeView final : public juce::Component,
+                       public juce::SettableTooltipClient
+{
+public:
+    static constexpr int cardWidth = 276, portRadius = 5, margin = 10, rowHeight = 20;
+    /** The component is wider than the card so that ports can stick out. */
+    static constexpr int overhang = 10;
+
+    /** With a board, this is a pedal: it sits inside of the board's view and has no ports. */
+    NodeView (App&, Canvas&, NodeID, NodeID board = {});
+
+    const NodeID id, board;
+    bool isPedal() const { return board != NodeID(); }
+
+    //=== Minimal form: only the name and the ports ============================
+    static constexpr int collapsedWidth = 156, portPitch = 16;
+    void setCollapsed (bool);
+    static int cardWidthFor (const Engine&, NodeID);
+
+    //=== For pedalboards ======================================================
+    static constexpr int plusSize = 24, boardMargin = 6;     // the space for a "+" along the row
+    void layoutPedals (const std::vector<NodeView*>&);
+    void forgetPedal (NodeView* v) { std::erase (pedals, v); }      // it is about to be deleted
+    /** Where something dropped here (relative to this view) goes in the row or column. */
+    int slotAt (juce::Point<int>, NodeID except = {}) const;
+
+    void setSelected (bool);
+    void refresh();                 // names, channels, errors
+    void updateMeters();
+    float outLevel() const { return shownOut; }
+    float lastPeak() const { return peak; }
+
+    juce::Rectangle<int> card() const { return getLocalBounds().reduced (overhang, 0); }
+    juce::Point<int> positionOnCanvas() const { return isPedal() ? getPosition() + getParentComponent()->getPosition() : getPosition(); }
+    juce::Point<int> portPosition (bool input, int port) const;      // in canvas coordinates
+    int portAt (juce::Point<int> local, bool input) const;           // -1: none
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    /** The margins of a pedal lie over the plus buttons, and there are no ports in them. */
+    bool hitTest (int x, int y) override { return ! isPedal() || card().contains (x, y); }
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+
+private:
+    struct Row
+    {
+        std::vector<std::pair<juce::Component*, int>> items;     // width; 0 = fill
+        juce::String label;
+        int port = -1;                                           // port at this row
+        int gap = 0;
+        bool output = false;                                     // that port is an output
+    };
+
+    RigProcessor* proc() const { return app.engine.get (id); }
+    template <typename C, typename... Args> C& make (Args&&...);
+    ParamSlider& slider (const char* param);
+    juce::ToggleButton& toggle (const char* param, const juce::String& text);
+    juce::ComboBox& choice (const char* param);
+    void build();
+    void fillChannels (juce::ComboBox&, const juce::StringArray&, int current);
+    void channelChosen (juce::ComboBox&, int& target);
+    void showFileMenu (bool impulse);
+    void step (int direction);
+    void loadFile (const juce::File&);
+    void paintCollapsed (juce::Graphics&);
+    juce::String portLabel (bool input, int port) const;
+    int portY (bool input, int port) const;
+    juce::String neighbourAt (bool input, int port) const;
+
+    App& app;
+    Canvas& canvas;
+    juce::OwnedArray<juce::Component> owned;
+    std::vector<Row> rows;
+    std::vector<ParamSlider*> sliders;
+    juce::Array<juce::ToggleButton*> toggles;
+    juce::Array<juce::TextButton*> positions;                    // of a switch
+
+    juce::TextButton close, power, change, moveLeft, moveRight, direction;
+    juce::OwnedArray<juce::TextButton> plus;                     // between the pedals of a board
+    std::vector<NodeView*> pedals;
+    juce::TextButton *fileButton = nullptr, *openButton = nullptr;
+    juce::ComboBox *device = nullptr, *left = nullptr, *right = nullptr, *size = nullptr;
+    LevelMeter meter { "out" };
+    juce::String info, error;
+    bool collapsed = false;
+    juce::Time lastPress, previousPress;                         // on this block, not on its controls
+    int expandedHeight = 0;
+    bool vertical = false;                                       // of the board, also in its pedals
+    bool selected = false, dragging = false, draggingCable = false;
+    int hoverPort = -1;
+    bool hoverIsInput = false;
+    float shownOut = 0, peak = 0;
+    int limitFrames = 0;
+    juce::Point<int> grabbedAt;
+};

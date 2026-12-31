@@ -1,0 +1,933 @@
+#include "MainComponent.h"
+
+class NamRigApplication final : public juce::JUCEApplication
+{
+public:
+    const juce::String getApplicationName() override    { return JUCE_APPLICATION_NAME_STRING; }
+    const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
+
+    /** The plugin scanner starts this program again, so several copies may run. */
+    bool moreThanOneInstanceAllowed() override { return true; }
+
+    void initialise (const juce::String&) override
+    {
+        const auto args = getCommandLineParameterArray();
+
+        if (args.contains (PluginCatalog::scanSwitch))
+        {
+            juce::Process::setDockIconVisible (false);
+            PluginCatalog::runScanChild (args);
+        }
+
+        const auto valueOf = [&args] (const char* name) -> juce::String
+        {
+            const auto i = args.indexOf (name);
+            return i >= 0 ? args[i + 1] : juce::String();
+        };
+
+        auto data = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                        #if JUCE_MAC
+                         .getChildFile ("Application Support")
+                        #endif
+                         .getChildFile ("NamRig");
+        if (const auto other = valueOf ("--data"); juce::File::isAbsolutePath (other))
+            data = juce::File (other);
+        data.createDirectory();
+
+        // For development: draws the window to an image, without using audio devices.
+        if (const auto image = valueOf ("--snapshot"); juce::File::isAbsolutePath (image))
+        {
+            snapshot (data, juce::File (image), args);
+            return;
+        }
+
+        if (args.contains ("--drag-test"))
+        {
+            dragTest (data);
+            return;
+        }
+
+        window = std::make_unique<MainWindow> (getApplicationName(), data);
+        window->main().startAudio();
+    }
+
+    void shutdown() override
+    {
+        window.reset();
+        offscreen.reset();
+    }
+
+    void systemRequestedQuit() override { quit(); }
+
+    void anotherInstanceStarted (const juce::String&) override {}
+
+private:
+    class MainWindow final : public juce::DocumentWindow
+    {
+    public:
+        MainWindow (const juce::String& name, const juce::File& data)
+            : DocumentWindow (name, juce::Colours::black, allButtons)
+        {
+            auto* content = new MainComponent (data);
+            setUsingNativeTitleBar (true);
+            setContentOwned (content, true);
+            setResizable (true, false);
+            setResizeLimits (980, 560, 10000, 10000);
+            centreWithSize (getWidth(), getHeight());
+           #if JUCE_MAC
+            juce::MenuBarModel::setMacMainMenu (content);
+           #else
+            setMenuBar (content, 26);
+           #endif
+            setVisible (true);
+        }
+
+        ~MainWindow() override
+        {
+           #if JUCE_MAC
+            juce::MenuBarModel::setMacMainMenu (nullptr);
+           #else
+            setMenuBar (nullptr);
+           #endif
+        }
+        MainComponent& main() { return *static_cast<MainComponent*> (getContentComponent()); }
+        /** Until something is clicked, the window has the focus and not its content. */
+        bool keyPressed (const juce::KeyPress& k) override { return main().keyPressed (k) || DocumentWindow::keyPressed (k); }
+        void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+    };
+
+    /** Input > board (gate, NAM, cab) > output */
+    static NodeID boardRig (MainComponent& m)
+    {
+        auto& e = m.getEngine();
+        const auto in = e.getNodes()[0], nam = e.getNodes()[1], out = e.getNodes()[2];
+        const auto board = e.add ("board", { 360, 24 });
+        e.remove (nam, false);
+        e.connect ({ in, 0, board, 0 });
+        e.connect ({ board, 0, out, 0 });
+        m.getCanvas().select (board);
+        for (auto* kind : { "block:gate", "block:nam", "block:cab" })
+            m.getCanvas().addItem (kind);
+        return board;
+    }
+
+    static void switchRig (Engine& e)
+    {
+        const auto nam = e.getNodes()[1], in = e.getNodes()[0], out = e.getNodes()[2];
+        const auto a = e.add ("switchin", {}), b = e.add ("switchout", {}), in2 = e.add ("input", {}), out2 = e.add ("output", {});
+        dynamic_cast<InputProcessor*> (e.get (in2))->left = dynamic_cast<InputProcessor*> (e.get (in2))->right = 1;
+        dynamic_cast<OutputProcessor*> (e.get (out2))->left = 2;
+        dynamic_cast<OutputProcessor*> (e.get (out2))->right = 3;
+        e.disconnect ({ in, 0, nam, 0 });
+        e.disconnect ({ nam, 0, out, 0 });
+        for (auto& c : { Cable { in, 0, a, 0 }, Cable { in2, 0, a, 1 }, Cable { a, 0, nam, 0 },
+                         Cable { nam, 0, b, 0 }, Cable { b, 0, out, 0 }, Cable { b, 1, out2, 0 } })
+            e.connect (c);
+    }
+
+    void snapshot (const juce::File& data, const juce::File& image, const juce::StringArray& args)
+    {
+        juce::Process::setDockIconVisible (false);
+        offscreen = std::make_unique<MainComponent> (data);
+        auto& m = *offscreen;
+        m.setSize (1440, 860);
+        m.newRig (args.contains ("--parallel") ? 1 : args.contains ("--stereo") ? 2 : 0);
+        if (args.contains ("--switch"))
+            switchRig (m.getEngine());
+        if (args.contains ("--board"))
+            boardRig (m);
+        if (args.contains ("--column"))
+            for (auto id : m.getEngine().getNodes())
+                if (m.getEngine().get (id)->kind == "board")
+                    m.getCanvas().toggleVertical (id);
+        if (args.contains ("--small"))      // every second block
+        {
+            bool small = false;
+            for (auto id : m.getEngine().getNodes())
+                m.getEngine().setCollapsed (id, small = ! small);
+            m.getCanvas().sync();
+        }
+        if (args.contains ("--dashes"))
+            m.setSignalStyle (Canvas::Signal::dashes);
+        if (args.contains ("--bent"))
+            m.setBentCables (true);
+        if (args.contains ("--light"))
+            m.setLight (true);
+
+        juce::Timer::callAfterDelay (700, [&m, image, args]
+        {
+            for (auto& e : m.getLibrary().getEntries())     // fill the amps with whatever is there
+                if (! e.isImpulse)
+                    for (auto id : m.getEngine().getNodes())
+                        if (auto* p = dynamic_cast<NamProcessor*> (m.getEngine().get (id)); p != nullptr && p->getFile() == juce::File())
+                        {
+                            p->load (e.file);
+                            break;
+                        }
+            m.getCanvas().arrange();
+            if (args.contains ("--switch"))
+            {
+                for (auto id : m.getEngine().getNodes())    // everything left of and above zero
+                    m.getEngine().setPosition (id, m.getEngine().getPosition (id) - juce::Point<int> (3000, 3000));
+                m.getCanvas().sync();
+                m.getCanvas().showAll();
+                m.keyPressed (juce::KeyPress ('2', juce::ModifierKeys(), '2'));
+            }
+            for (auto id : m.getEngine().getNodes())
+                if (m.getEngine().get (id)->kind == "nam")
+                    m.getCanvas().select (id);
+            if (args.contains ("--plugins"))   m.getSidebar().showTab (1);
+            if (args.contains ("--blocks"))    m.getSidebar().showTab (2);
+            if (args.contains ("--settings"))  m.showSettings();
+
+            // Play a tone through the rig, so that meters and cables are alive.
+            auto& e = m.getEngine();
+            e.muted = false;
+            e.prepare (48000, 512, 2, 2);
+            juce::Timer::callAfterDelay (900, [&m, image]
+            {
+                juce::AudioBuffer<float> in (2, 512), out (2, 512);
+                for (int block = 0; block < 240; ++block)
+                {
+                    if (block % 3 == 0)
+                        m.getCanvas().tick();
+                    for (int i = 0; i < 512; ++i)
+                        for (int c = 0; c < 2; ++c)
+                            in.setSample (c, i, 0.1f * (1.0f - (float) (block % 80) / 80.0f) * (float) std::sin ((block * 512 + i) * 0.0288));
+                    m.getEngine().process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
+                }
+                juce::Timer::callAfterDelay (120, [&m, image]
+                {
+                    image.deleteFile();
+                    juce::FileOutputStream stream (image);
+                    juce::PNGImageFormat().writeImageToStream (m.createComponentSnapshot (m.getLocalBounds(), true, 2.0f), stream);
+                    quit();
+                });
+            });
+        });
+    }
+
+    static NodeView* findView (juce::Component& parent, juce::AudioProcessorGraph::NodeID id)
+    {
+        for (auto* c : parent.getChildren())
+        {
+            if (auto* v = dynamic_cast<NodeView*> (c); v != nullptr && v->id == id)
+                return v;
+            if (auto* v = findView (*c, id))
+                return v;
+        }
+        return nullptr;
+    }
+
+    /** What cables show, and the settings. */
+    static int signalTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "signal: " << what << std::endl;
+        };
+        m.newRig (0);
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        const auto in = e.getNodes()[0];
+        e.prepare (48000, 512, 2, 2);
+
+        juce::AudioBuffer<float> audio (2, 512), out (2, 512);
+        int sample = 0;
+        const auto play = [&] (float level)     // one tick
+        {
+            for (int block = 0; block < 3; ++block)
+            {
+                for (int i = 0; i < 512; ++i, ++sample)
+                    for (int c = 0; c < 2; ++c)
+                        audio.setSample (c, i, level * (float) std::sin (sample * 0.0288));
+                e.process (audio.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
+            }
+            canvas.tick();
+        };
+
+        for (int i = 0; i < 60; ++i)
+            play (0);
+        check (! canvas.hasSignal (in) && canvas.waveAt (in, 0) <= 0, "silence");
+
+        // Weak and uneven, as when a note fades or an interface hums.
+        int changes = 0;
+        bool was = false;
+        for (int i = 0; i < 300; ++i)
+        {
+            play (i % 20 < 5 ? 0.002f : 0.0002f);
+            changes += canvas.hasSignal (in) != was ? 1 : 0;
+            was = canvas.hasSignal (in);
+        }
+        check (was && changes == 1, "a weak signal doesn't blink: " + juce::String (changes) + " change");
+        play (0.01f);
+        int left = 0;
+        while (canvas.hasSignal (in) && left < 1000)
+        {
+            play (0);
+            ++left;
+        }
+        check (left > 25 && left < 90, "silence shows after " + juce::String (left) + " ticks");
+
+        for (int i = 0; i < 400; ++i)
+            play (0);
+        play (0.5f);
+        check (canvas.waveAt (in, 200) <= 0, "a note starts at the block");
+        const auto front = [&]
+        {
+            float d = 0;
+            for (float x = 0; x < 1000; x += 1)
+                if (canvas.waveAt (in, x) > 0.01f)
+                    d = x;
+            return d;
+        };
+        for (int i = 0; i < 20; ++i)
+            play (0.5f);
+        const auto a = front();
+        for (int i = 0; i < 48; ++i)
+            play (0.5f);
+        const auto b = front();
+        check (std::abs (b - a - 48 * 3) < 20, "and travels: " + juce::String (a) + " to " + juce::String (b));
+
+        const auto crest = [&]
+        {
+            float largest = 0;
+            for (float x = 0; x < 36; x += 1)
+                largest = juce::jmax (largest, canvas.waveAt (in, x));
+            return largest;
+        };
+        const auto loud = crest();
+        for (int i = 0; i < 100; ++i)
+            play (0.01f);
+        const auto soft = crest();
+        check (loud > 0.9f && soft > 0.2f && soft < loud * 0.7f, "louder is thicker: " + juce::String (loud) + ", " + juce::String (soft));
+        float jump = 0;
+        for (int i = 0; i < 100; ++i)
+        {
+            const auto before = canvas.waveAt (in, 30);
+            play (i % 7 == 0 ? 0.002f : 0.0f);
+            jump = juce::jmax (jump, std::abs (canvas.waveAt (in, 30) - before));
+        }
+        check (jump < 0.35f, "weak signals move smoothly: " + juce::String (jump));
+
+        // Painting many moving cables must stay cheap.
+        for (int i = 0; i < 100; ++i)
+            play (0.5f);
+        double times[3] {};
+        for (int s = 0; s < 3; ++s)
+        {
+            m.setSignalStyle ((Canvas::Signal) s);
+            canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 2.0f);
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            for (int i = 0; i < 10; ++i)
+                canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 2.0f);
+            times[s] = (juce::Time::getMillisecondCounterHiRes() - start) / 10;
+        }
+        check (times[0] < times[2] + 15, "ms per full picture with waves, dashes, plain: " + juce::String (times[0], 1) + ", " + juce::String (times[1], 1) + ", " + juce::String (times[2], 1));
+
+        m.newRig (0);
+        auto last = e.getNodes()[0];
+        for (int i = 0; i < 24; ++i)
+        {
+            const auto next = e.add ("gate", { 0, 0 });
+            e.connect ({ last, 0, next, 0 });
+            last = next;
+        }
+        canvas.arrange();
+        canvas.showAll();
+        for (int i = 0; i < 30; ++i)
+            play (0.01f);
+        for (int s = 0; s < 3; s += 2)
+        {
+            m.setSignalStyle ((Canvas::Signal) s);
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            for (int i = 0; i < 10; ++i)
+                canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 2.0f);
+            times[s] = (juce::Time::getMillisecondCounterHiRes() - start) / 10;
+        }
+        check (times[0] < 16, "ms with 27 blocks, with waves and plain: " + juce::String (times[0], 1) + ", " + juce::String (times[2], 1));
+
+        // The panel shows and changes the same settings as the menu.
+        m.showSettings();
+        const std::function<juce::ComboBox* (juce::Component&, const juce::String&)> find = [&] (juce::Component& parent, const juce::String& title) -> juce::ComboBox*
+        {
+            for (auto* c : parent.getChildren())
+            {
+                if (auto* box = dynamic_cast<juce::ComboBox*> (c); box != nullptr && box->getTitle() == title)
+                    return box;
+                if (auto* box = find (*c, title))
+                    return box;
+            }
+            return nullptr;
+        };
+        auto *signal = find (m, "Signal on cables"), *shape = find (m, "Cable shape"), *colours = find (m, "Colours");
+        const bool complete = signal != nullptr && shape != nullptr && colours != nullptr && find (m, "Input device") != nullptr && find (m, "Output device") != nullptr;
+        check (complete, "the panel has input, output and view");
+        if (complete)
+        {
+            check (signal->getSelectedItemIndex() == 2, "it shows the current state");
+            signal->setSelectedItemIndex (0, juce::sendNotificationSync);
+            shape->setSelectedItemIndex (1, juce::sendNotificationSync);
+            colours->setSelectedItemIndex (1, juce::sendNotificationSync);
+            check (canvas.getSignalStyle() == Canvas::Signal::waves && canvas.hasBentCables() && theme::light, "choices apply at once");
+            m.keyPressed (juce::KeyPress ('b', juce::ModifierKeys::commandModifier, 0));
+            check (shape->getSelectedItemIndex() == 0, "shortcuts update the panel");
+            colours->setSelectedItemIndex (0, juce::sendNotificationSync);
+            auto* panel = signal->getParentComponent()->getParentComponent();
+            check (panel->isKeyboardFocusContainer(), "tab stays in the panel");
+            for (auto* c : signal->getParentComponent()->getChildren())
+                if (! signal->getParentComponent()->getLocalBounds().contains (c->getBounds()))
+                    check (false, "a control is outside of the panel");
+        }
+        return failures;
+    }
+
+    /** Several switches, each with its own keys. */
+    static int switchTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "switch: " << what << std::endl;
+        };
+        m.newRig (0);
+        auto& e = m.getEngine();
+        std::vector<NodeID> ids;
+        for (int i = 0; i < 9; ++i)
+            ids.push_back (e.add (i % 2 == 0 ? "switchin" : "switchout", { 0, 1000 + i * 300 }));
+        m.getCanvas().sync();
+        juce::StringArray all;
+        for (auto id : ids)
+            all.add (e.switchKeys (id));
+        check (all.joinIntoString (" ") == "1234 5678 ABCD EFGH IJKL NOPQ RSTU VWXY ", "keys: " + all.joinIntoString (" "));
+
+        const auto press = [&] (char c) { return m.keyPressed (juce::KeyPress (c, juce::ModifierKeys(), (juce::juce_wchar) c)); };
+        const auto positions = [&]
+        {
+            juce::String s;
+            for (auto id : ids)
+                if (auto* sw = dynamic_cast<SwitchProcessor*> (e.get (id)))
+                    s << sw->position();
+            return s;
+        };
+        press ('2'); press ('7'); press ('d'); press ('F');
+        check (positions() == "123100000", "each key works on its own switch: " + positions());
+        m.getCanvas().select (ids[2]);
+        press ('4');
+        check (positions() == "323100000", "whichever is selected: " + positions());
+        m.keyPressed (juce::KeyPress ('A', juce::ModifierKeys(), (juce::juce_wchar) 0x444));     // on a Russian keyboard
+        check (positions() == "320100000", "letters on a Cyrillic keyboard: " + positions());
+        press ('D');
+        check (! press ('9') && ! press ('z') && positions() == "323100000", "other keys do nothing");
+
+        e.remove (ids[0], false);
+        m.getCanvas().sync();
+        check (e.switchKeys (ids[1]) == "5678" && e.switchKeys (ids[2]) == "ABCD", "keys stay when another switch is removed");
+        check (e.switchKeys (ids[8]) == "1234", "the ninth switch gets the free keys");
+        e.remove (ids[3], false);
+        check (e.switchKeys (e.add ("switchin", { 0, 0 })) == "EFGH", "and so does a new one");
+        const auto keysOf = [&]
+        {
+            juce::StringArray k;
+            for (auto id : e.getNodes())
+                if (dynamic_cast<SwitchProcessor*> (e.get (id)) != nullptr)
+                    k.add (e.switchKeys (id));
+            return k.joinIntoString (" ");
+        };
+        const auto before = keysOf();
+        auto saved = e.save();
+        e.load (saved);
+        check (keysOf() == before, "keys are saved: " + keysOf());
+        for (auto t : saved)
+            t.removeProperty ("keys", nullptr);
+        e.load (saved);
+        check (keysOf().startsWith ("1234 5678 ABCD"), "rigs from before get keys too");
+        return failures;
+    }
+
+    /** Double-clicks titles, like a user would. */
+    static int collapseTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "collapse: " << what << std::endl;
+        };
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        const auto doubleClick = [&] (NodeID id, int presses = 2)
+        {
+            auto* v = findView (m, id);
+            const auto now = juce::Time::getCurrentTime();
+            const juce::Point<float> p (60, 13);
+            const juce::MouseEvent click (juce::Desktop::getInstance().getMainMouseSource(), p, {}, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, v, v, now, p, now, 2, false);
+            for (int i = 0; i < presses; ++i)
+            {
+                v->mouseDown (click);
+                v->mouseUp (click);
+                if (i > 0 || presses == 1)
+                    v->mouseDoubleClick (click);
+            }
+        };
+        const auto shown = [&] (NodeID id)
+        {
+            int n = 0;
+            for (auto* c : findView (m, id)->getChildren())
+                n += c->isVisible() ? 1 : 0;
+            return n;
+        };
+        const auto overlap = [&]
+        {
+            for (auto a : e.getNodes())
+                for (auto b : e.getNodes())
+                    if (a != b && e.boardOf (a) == NodeID() && e.boardOf (b) == NodeID()
+                         && findView (m, a)->card().withPosition (e.getPosition (a)).intersects (findView (m, b)->card().withPosition (e.getPosition (b))))
+                        return true;
+            return false;
+        };
+
+        for (int rig = 0; rig < 3; ++rig)
+        {
+            m.newRig (rig);
+            canvas.arrange();
+            const auto original = e.save().toXmlString();
+            for (auto id : e.getNodes())
+            {
+                const auto kind = e.get (id)->kind;
+                const auto controls = shown (id);
+                const auto size = findView (m, id)->getLocalBounds();
+                doubleClick (id);
+                auto* v = findView (m, id);
+                canvas.refreshNodes();
+                bool ports = shown (id) == 0 && v->card().getWidth() == NodeView::collapsedWidth && v->getHeight() < 80;
+                for (const bool input : { true, false })
+                    for (int i = 0; i < (input ? e.get (id)->numInPorts : e.get (id)->numOutPorts); ++i)
+                        ports = ports && v->portAt (v->portPosition (input, i) - v->getPosition(), input) == i
+                                      && v->getLocalBounds().contains (v->portPosition (input, i) - v->getPosition());
+                check (ports && ! overlap(), kind + ": only the name and all ports, " + v->getLocalBounds().toString());
+                doubleClick (id);
+                check (shown (id) == controls && findView (m, id)->getLocalBounds() == size && ! overlap(), kind + ": expands again");
+            }
+            check (e.save().toXmlString() == original, "everything is back in its place");
+
+            for (auto id : e.getNodes())
+                doubleClick (id);
+            canvas.arrange();
+            check (! overlap(), "small blocks are arranged");
+            const auto saved = e.save();
+            for (auto id : e.getNodes())
+            {
+                doubleClick (id);
+                if (overlap())
+                    check (false, "expanding " + e.get (id)->kind + " makes room");
+            }
+            e.load (saved);
+            bool all = true;
+            for (auto id : e.getNodes())
+                all = all && e.isCollapsed (id) && shown (id) == 0;
+            check (all, "saved and loaded");
+        }
+
+        m.newRig (0);
+        const auto board = boardRig (m);
+        const auto pedal = e.getPedals (board)[1];
+        const auto wide = findView (m, board)->getWidth();
+        doubleClick (pedal);
+        check (shown (pedal) == 0 && findView (m, board)->getWidth() == wide - (NodeView::cardWidth - NodeView::collapsedWidth) && ! overlap(), "a pedal, and the board shrinks");
+        doubleClick (board);
+        check (shown (board) == 0 && canvas.getSelectedNode() == board, "a whole board");
+        canvas.addItem ("block:gate");
+        check (e.getPedals (board).size() == 4 && shown (board) == 0 && canvas.getSelectedNode() == board, "adding to a collapsed board keeps it small");
+        e.undo();
+        doubleClick (board);
+        check (findView (m, e.getPedals (board)[0])->isVisible() && shown (pedal) == 0 && ! overlap(), "expanding the board shows the pedals as they were");
+        e.undo();
+        check (shown (board) == 0, "undo");
+
+        // Undo can hide the selected pedal.
+        doubleClick (board);
+        canvas.select (e.getPedals (board)[0]);
+        e.undo();
+        check (canvas.getSelectedNode() == board, "a hidden pedal is never selected");
+        canvas.select (e.getPedals (board)[0]);
+        check (canvas.getSelectedNode() == board, "nor can it be");
+        check (findView (m, board)->slotAt ({ 5, 5 }) == (int) e.getPedals (board).size(), "dropping on a collapsed board appends");
+
+        m.newRig (0);
+        canvas.arrange();
+        const auto in = e.getNodes()[0], amp = e.getNodes()[1], last = e.getNodes()[2];
+        doubleClick (in, 3);
+        check (e.isCollapsed (in), "a triple click counts once");
+        doubleClick (in, 4);
+        check (e.isCollapsed (in), "four clicks count twice");
+        doubleClick (in);
+        juce::Thread::sleep (juce::MouseEvent::getDoubleClickTimeout() + 50);
+        doubleClick (in, 1);
+        check (! e.isCollapsed (in), "a click that began elsewhere doesn't count");
+
+        // A block far away stays where it is.
+        const auto x = e.getPosition (in).x;
+        e.setPosition (amp, { x + 1000, e.getPosition (in).y });
+        e.setPosition (last, { x + 1400, e.getPosition (in).y });
+        canvas.sync();
+        for (int i = 0; i < 6; ++i)
+            canvas.toggleCollapsed (in);
+        check (e.getPosition (amp).x == x + 1000 && e.getPosition (last).x == x + 1400, "distant blocks don't drift");
+
+        // Nor with a stranger close by, which itself stays too.
+        const auto close = e.add ("gate", { x + NodeView::cardWidth + 12, e.getPosition (in).y });
+        canvas.sync();
+        for (int i = 0; i < 6; ++i)
+            canvas.toggleCollapsed (in);
+        check (e.getPosition (amp).x == x + 1000 && e.getPosition (close).x == x + NodeView::cardWidth + 12, "nor with another block in between");
+        e.remove (close, false);
+        canvas.sync();
+
+        // What is pushed must not cover a stranger.
+        canvas.toggleCollapsed (in);
+        e.setPosition (amp, { x + 180, e.getPosition (in).y });
+        const auto stranger = e.add ("gate", { x + 180 + NodeView::cardWidth + 24, e.getPosition (in).y });
+        e.setPosition (last, { x + 2000, e.getPosition (in).y });
+        canvas.sync();
+        canvas.toggleCollapsed (in);
+        check (! overlap() && e.getPosition (stranger).x > x + 480, "expanding takes unconnected blocks along");
+
+        // A block pushed down lands on one that starts higher but beside the board.
+        m.newRig (0);
+        const auto tall = boardRig (m);
+        const auto at = e.getPosition (tall);
+        const auto under = e.add ("nam", at + juce::Point<int> (108, findView (m, tall)->getHeight() + 24));
+        e.add ("nam", at + juce::Point<int> (300, 0));
+        const auto beside = e.getNodes().back();
+        canvas.sync();
+        canvas.toggleVertical (tall);
+        const auto pushed = e.getPosition (under);
+        e.undo();
+        e.setPosition (beside, { at.x + 300, pushed.y - 96 });
+        canvas.sync();
+        canvas.toggleVertical (tall);
+        check (! overlap(), "pushed blocks push others");
+        check (findView (m, tall)->getTooltip() == juce::String ((int) e.getPedals (tall).size()) + " effects", "the board tells the number of effects");
+        return failures;
+    }
+
+    /** The wheel and the shape of the cables. */
+    static int viewTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "view: " << what << std::endl;
+        };
+        m.newRig (0);
+        auto& canvas = m.getCanvas();
+        canvas.arrange();
+        auto* block = findView (m, m.getEngine().getNodes()[1]);
+        const juce::Point<int> at = canvas.getLocalPoint (block, juce::Point<int> (150, 90));
+        const auto wheel = [&] (juce::Component& target, float delta, bool natural, juce::ModifierKeys mods = {})
+        {
+            const auto now = juce::Time::getCurrentTime();
+            const auto p = target.getLocalPoint (&canvas, at.toFloat());
+            const juce::MouseEvent e (juce::Desktop::getInstance().getMainMouseSource(), p, mods, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                      &target, &target, now, p, now, 1, false);
+            target.mouseWheelMove (e, { 0.0f, delta, natural, false, false });
+        };
+        const auto scale = [&] { return canvas.getLocalArea (block, juce::Rectangle<float> (100, 1)).getWidth() / 100; };
+
+        const auto before = scale();
+        const auto under = canvas.toSurface (at);
+        wheel (canvas, 0.1f, false);
+        check (scale() > before * 1.2f, "wheel away zooms in: " + juce::String (before) + " to " + juce::String (scale()));
+        check (canvas.toSurface (at).getDistanceFrom (under) <= 1, "what is under the pointer stays there");
+        wheel (canvas, 0.1f, true);
+        check (std::abs (scale() - before) < 0.01f, "natural scrolling is taken into account");
+
+        int controls = 0;
+        const auto state = m.getEngine().save().toXmlString();
+        for (auto* c : block->getChildren())
+        {
+            const auto s = scale();
+            wheel (*c, -0.05f, false);
+            controls += scale() < s ? 1 : 0;
+            wheel (*c, 0.05f, false);
+        }
+        check (controls == block->getNumChildComponents() && m.getEngine().save().toXmlString() == state,
+               "also over the controls of a block, without changing them");
+
+        const auto s = scale();
+        const auto p = canvas.toSurface (at);
+        wheel (canvas, 0.1f, false, juce::ModifierKeys::shiftModifier);
+        check (std::abs (scale() - s) < 0.001f && canvas.toSurface (at) != p, "shift moves");
+        for (int i = 0; i < 100; ++i)
+            wheel (canvas, 0.2f, false);
+        const auto largest = scale();
+        for (int i = 0; i < 100; ++i)
+            wheel (canvas, -0.2f, false);
+        check (largest <= 2.001f && scale() >= 0.099f, "zoom has limits");
+
+        m.keyPressed (juce::KeyPress ('b', juce::ModifierKeys::commandModifier, 0));
+        check (canvas.hasBentCables(), "cmd B bends the cables");
+        m.keyPressed (juce::KeyPress ('b', juce::ModifierKeys::commandModifier, 0));
+        check (! canvas.hasBentCables(), "and straightens them");
+        return failures;
+    }
+
+    /** Works on a pedalboard like a user would. */
+    static int boardTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "board: " << what << std::endl;
+        };
+        m.newRig (0);
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        const auto out = e.getNodes()[2];
+        const auto outBefore = e.getPosition (out).x;
+        const auto board = boardRig (m);
+        const auto kinds = [&]
+        {
+            juce::String s;
+            for (auto id : e.getPedals (board))
+                s << e.get (id)->kind << ' ';
+            return s.trim();
+        };
+        check (kinds() == "gate nam cab", "effects are added in a row: " + kinds());
+        check (canvas.getSelectedNode() == e.getPedals (board)[2], "the new effect is selected");
+        const auto width = findView (m, board)->card().getWidth();
+        check (e.getPosition (out).x - outBefore == width - NodeView::cardWidth && width == NodeView::cardWidthFor (e, board), "the output makes room");
+
+        for (auto id : e.getPedals (board))
+        {
+            auto* v = findView (m, id);
+            check (v != nullptr && v->getParentComponent() == findView (m, board) && v->getParentComponent()->getLocalBounds().contains (v->getBounds()), "a pedal is inside of the board");
+        }
+
+        canvas.movePedal (e.getPedals (board)[2], -1);
+        check (kinds() == "gate cab nam", "move left: " + kinds());
+        canvas.movePedal (e.getPedals (board)[0], -1);
+        check (kinds() == "gate cab nam", "the first can't go further left");
+        canvas.addPedal (board, 0, "block:nam");
+        check (kinds() == "nam gate cab nam", "add before: " + kinds());
+        canvas.addPedal (board, 0, "block:cab", e.getPedals (board)[0]);
+        check (kinds() == "cab gate cab nam", "change effect: " + kinds());
+        canvas.addPedal (board, 2, "block:split");
+        check (kinds() == "cab gate cab nam", "a split doesn't fit");
+        e.undo();
+        check (kinds() == "nam gate cab nam", "undo: " + kinds());
+
+        const auto plusWorks = [&]
+        {
+            auto* row = findView (m, board);
+            int found = 0;
+            for (auto* c : row->getChildren())
+                if (c->getTitle() == "Add effect" && c->isVisible())
+                {
+                    ++found;
+                    for (int x = 0; x < c->getWidth(); ++x)
+                        if (row->getComponentAt (c->getX() + x, c->getBounds().getCentreY()) != c)
+                            return 0;
+                }
+            return found;
+        };
+        check (plusWorks() == 5, "every + can be clicked over its whole width");
+        const auto tight = [&]     // nothing but the title, the pedals and an even margin
+        {
+            const auto* row = findView (m, board);
+            juce::Rectangle<int> inside;
+            for (auto* c : row->getChildren())
+                if (c->isVisible() && c->getY() > 26)
+                {
+                    const auto* pedal = dynamic_cast<const NodeView*> (c);
+                    const auto area = pedal != nullptr ? pedal->card() + pedal->getPosition() : c->getBounds();
+                    inside = inside.isEmpty() ? area : inside.getUnion (area);
+                }
+            const auto card = row->card();
+            const auto below = card.getBottom() - inside.getBottom(), side = inside.getX() - card.getX();
+            return below >= 6 && below <= 9 && side >= 6 && side <= 8 && card.getRight() - inside.getRight() <= 8;
+        };
+        check (tight(), "the board fits its effects");
+
+        canvas.toggleVertical (board);
+        {
+            const auto list = e.getPedals (board);
+            bool column = tight() && plusWorks() == 5 && findView (m, board)->card().getWidth() == NodeView::cardWidth + 12;
+            for (size_t i = 1; i < list.size(); ++i)
+                column = column && findView (m, list[i])->getY() >= findView (m, list[i - 1])->getBottom();
+            check (column, "in a column: " + findView (m, board)->getLocalBounds().toString());
+
+            canvas.showAll();
+            auto* v = findView (m, list[0]);
+            const auto from = canvas.getLocalPoint (v, juce::Point<float> (40, 13));
+            const auto to = canvas.getLocalPoint (findView (m, list[2]), juce::Point<float> (40, 150));
+            const auto send = [&] (juce::Point<float> at, int action)
+            {
+                const auto now = juce::Time::getCurrentTime();
+                const juce::MouseEvent event (juce::Desktop::getInstance().getMainMouseSource(), v->getLocalPoint (&canvas, at),
+                                              juce::ModifierKeys::leftButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, v, v, now,
+                                              v->getLocalPoint (&canvas, from), now, 1, action != 0);
+                action == 0 ? v->mouseDown (event) : action == 1 ? v->mouseDrag (event) : v->mouseUp (event);
+            };
+            send (from, 0);
+            for (int i = 1; i <= 20; ++i)
+                send (from + (to - from) * ((float) i / 20.0f), 1);
+            send (to, 2);
+            check (e.pedalIndex (list[0]) == 2, "drag down in a column");
+            e.undo();
+
+            const auto saved = e.save();
+            e.load (saved);
+            int vertical = 0;
+            for (auto id : e.getNodes())
+                vertical += e.isVertical (id) ? 1 : 0;
+            e.undo();
+            check (vertical == 1, "the direction is saved");
+
+            for (auto id : list)
+                canvas.toggleCollapsed (id);
+            check (tight() && findView (m, board)->getHeight() == 26 + 6 + 24 + (int) list.size() * (26 + 24) + 6 && findView (m, board)->card().getWidth() == NodeView::collapsedWidth + 12,
+                   "small effects make a small board: " + findView (m, board)->getLocalBounds().toString());
+            for (size_t i = 0; i < list.size(); ++i)
+                e.undo();
+
+            // What is below must not be covered.
+            const auto below = e.add ("gate", e.getPosition (board) + juce::Point<int> (0, findView (m, board)->getHeight() + 24));
+            canvas.addPedal (board, 0, "block:nam");
+            check (! findView (m, board)->getBounds().intersects (findView (m, below)->getBounds()), "a growing column pushes down what is below");
+            e.undo();
+            e.remove (below, false);
+        }
+        e.undo();
+        check (! e.isVertical (board) && tight(), "undo returns to a row");
+
+        // Drag the first pedal to the end.
+        canvas.showAll();
+        const auto id = e.getPedals (board)[0];
+        auto* v = findView (m, id);
+        const auto grab = canvas.getLocalPoint (v, juce::Point<float> (40, 13));
+        const auto end = canvas.getLocalPoint (findView (m, e.getPedals (board)[3]), juce::Point<float> (200, 13));
+        const auto mouse = [&] (juce::Point<float> at, int action)
+        {
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent event (juce::Desktop::getInstance().getMainMouseSource(), v->getLocalPoint (&canvas, at),
+                                          juce::ModifierKeys::leftButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, v, v, now,
+                                          v->getLocalPoint (&canvas, grab), now, 1, action != 0);
+            action == 0 ? v->mouseDown (event) : action == 1 ? v->mouseDrag (event) : v->mouseUp (event);
+        };
+        mouse (grab, 0);
+        for (int i = 1; i <= 20; ++i)
+            mouse (grab + (end - grab) * ((float) i / 20.0f), 1);
+        mouse (end, 2);
+        check (e.pedalIndex (id) == 3, "drag to the end: position " + juce::String (e.pedalIndex (id)));
+        e.undo();
+        check (e.pedalIndex (id) == 0, "one undo for the whole drag");
+
+        const auto outAt = e.getPosition (out).x;
+        canvas.select (id);
+        canvas.deleteSelection();
+        check (kinds() == "gate cab nam" && e.getPosition (out).x < outAt, "delete: " + kinds());
+        canvas.arrange();
+        check (e.getPosition (out).x >= e.getPosition (board).x + NodeView::cardWidthFor (e, board), "arrange respects the width of the board");
+        for (int i = 0; i < 3; ++i)
+            canvas.removeNode (e.getPedals (board)[0]);
+        check (kinds().isEmpty() && plusWorks() == 1 && tight() && findView (m, board)->getHeight() < 70, "an empty board is small");
+        for (int i = 0; i < 3; ++i)
+            e.undo();
+        check (kinds() == "gate cab nam" && plusWorks() == 4, "and can be restored");
+        canvas.removeNode (board);
+        check (e.getNodes().size() == 2 && e.getCables().size() == 1, "removing the board joins the cable");
+        e.undo();
+        check (kinds() == "gate cab nam" && findView (m, e.getPedals (board)[1]) != nullptr, "undo brings the board back");
+        return failures;
+    }
+
+    /** For development: drags every block with mouse events and checks that it stays under
+        the pointer. No window is needed. */
+    void dragTest (const juce::File& data)
+    {
+        juce::Process::setDockIconVisible (false);
+        offscreen = std::make_unique<MainComponent> (data);
+        auto& m = *offscreen;
+        m.setSize (1440, 860);
+        int failures = 0;
+
+        for (int rig = 0; rig < 3; ++rig)       // these are shown at different zoom levels
+        {
+            m.newRig (rig);
+            m.getCanvas().arrange();
+
+            for (auto id : m.getEngine().getNodes())
+            {
+                auto* view = findView (m, id);
+                const auto zoom = m.getLocalArea (view, view->getLocalBounds().toFloat()).getWidth() / (float) view->getWidth();
+                const auto start = m.getEngine().getPosition (id);
+                const auto grab = m.getLocalPoint (view, juce::Point<float> (60.0f, 13.0f));
+                enum Action { press, drag, release };
+                const auto mouse = [&] (juce::Point<float> offset, Action action)
+                {
+                    // Like Component::internalMouseDrag: both points are relative to where the block is now.
+                    const auto now = juce::Time::getCurrentTime();
+                    const juce::MouseEvent e (juce::Desktop::getInstance().getMainMouseSource(),
+                                              view->getLocalPoint (&m, grab + offset), juce::ModifierKeys::leftButtonModifier,
+                                              0.0f, 0.0f, 0.0f, 0.0f, 0.0f, view, view, now,
+                                              view->getLocalPoint (&m, grab), now, 1, action != press);
+                    if (action == press)      view->mouseDown (e);
+                    else if (action == drag)  view->mouseDrag (e);
+                    else                      view->mouseUp (e);
+                };
+                const auto check = [&] (juce::Point<float> offset, const char* what)
+                {
+                    const auto moved = (m.getEngine().getPosition (id) - start).toFloat();
+                    const auto expected = offset / zoom;
+                    const bool ok = std::abs (moved.x - expected.x) <= 13 && std::abs (moved.y - expected.y) <= 13;
+                    failures += ok ? 0 : 1;
+                    std::cout << (ok ? "  ok   " : "  FAIL ") << m.getEngine().get (id)->kind << " zoom " << zoom << ' ' << what
+                              << ": moved " << moved.toString() << ", pointer " << expected.toString() << std::endl;
+                };
+
+                mouse ({}, press);
+                for (int i = 1; i <= 40; ++i)
+                    mouse ({ (float) i * 2, (float) i }, drag);
+                check ({ 80, 40 }, "slow drag");
+                mouse ({ 120, 120 }, drag);
+                check ({ 120, 120 }, "quick drag");
+                for (int i = 0; i < 10; ++i)
+                    mouse ({ 120, 120 }, drag);
+                check ({ 120, 120 }, "holding still");
+                mouse ({}, drag);
+                check ({}, "back to the start");
+
+                // The canvas has no edge: hold the block outside of the window for a while.
+                const auto& canvas = m.getCanvas();
+                const auto corner = canvas.getPosition().toFloat() - juce::Point<float> (30, 30);
+                for (int i = 0; i < 200; ++i)
+                    mouse (corner - grab, drag);
+                const auto far = m.getEngine().getPosition (id);
+                const auto now = m.getLocalPoint (view, juce::Point<float> (60.0f, 13.0f));
+                const bool ok = far.x < -500 && far.y < -500 && now.getDistanceFrom (corner) < 40;
+                failures += ok ? 0 : 1;
+                std::cout << (ok ? "  ok   " : "  FAIL ") << "beyond the edge: at " << far.toString() << ", "
+                          << now.getDistanceFrom (corner) << " px from the pointer" << std::endl;
+                mouse (corner - grab, release);
+                m.getEngine().undo();
+                m.getCanvas().showAll();
+            }
+        }
+        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + signalTest (m);
+        std::cout << failures << " failed" << std::endl;
+        setApplicationReturnValue (failures > 0 ? 1 : 0);
+        quit();
+    }
+
+    std::unique_ptr<MainWindow> window;
+    std::unique_ptr<MainComponent> offscreen;
+};
+
+START_JUCE_APPLICATION (NamRigApplication)

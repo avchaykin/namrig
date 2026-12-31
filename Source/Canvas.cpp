@@ -1,0 +1,1437 @@
+#include "Canvas.h"
+
+#include <set>
+
+using juce::Point;
+using juce::Rectangle;
+using juce::String;
+
+static constexpr float minZoom = 0.1f;
+
+Canvas::Canvas (App& a) : app (a)
+{
+    setWantsKeyboardFocus (true);
+    setView (offset, zoom);
+}
+
+Canvas::~Canvas() = default;
+
+NodeView* Canvas::view (NodeID id) const
+{
+    const auto it = views.find (id.uid);
+    return it != views.end() ? it->second.get() : nullptr;
+}
+
+NodeView* Canvas::viewAt (Point<int> p) const
+{
+    NodeView* found = nullptr;
+    for (auto& [uid, v] : views)
+        if (v->isVisible() && v->card().translated (v->positionOnCanvas().x, v->positionOnCanvas().y).expanded (v->isPedal() ? 0 : 4).contains (p))
+            if (found == nullptr || v->isPedal())       // a pedal rather than the board below it
+                found = v.get();
+    return found;
+}
+
+//==============================================================================
+void Canvas::nodeRemoved (NodeID id)
+{
+    flows.erase (id.uid);
+    const auto it = views.find (id.uid);
+    if (it == views.end())
+        return;
+
+    // This may run inside one of the view's own callbacks: delete it later.
+    auto old = std::shared_ptr<NodeView> (std::move (it->second));
+    views.erase (it);
+    if (auto* parent = old->getParentComponent())
+    {
+        if (auto* row = dynamic_cast<NodeView*> (parent))
+            row->forgetPedal (old.get());
+        parent->removeChildComponent (old.get());
+    }
+    juce::MessageManager::callAsync ([old] {});
+
+    if (selectedNode == id)
+        selectedNode = {};
+    if (pending && pending->node == id)
+        pending.reset();
+}
+
+/** The block itself, or the collapsed board that hides it. */
+NodeID Canvas::visible (NodeID id) const
+{
+    const auto board = app.engine.boardOf (id);
+    return board != NodeID() && app.engine.isCollapsed (board) ? board : id;
+}
+
+void Canvas::sync()
+{
+    selectedNode = visible (selectedNode);
+    const auto nodes = app.engine.getNodes();
+    for (const bool pedals : { false, true })       // boards must exist before their pedals
+        for (auto id : nodes)
+        {
+            const auto board = app.engine.boardOf (id);
+            if ((board != NodeID()) != pedals)
+                continue;
+            if (const auto* old = view (id); old != nullptr && old->board != board)
+                nodeRemoved (id);
+
+            auto& v = views[id.uid];
+            if (v == nullptr)
+            {
+                v = std::make_unique<NodeView> (app, *this, id, board);
+                if (! pedals)
+                    v->setTransform (transform());
+                (pedals ? static_cast<juce::Component*> (view (board)) : this)->addAndMakeVisible (*v);
+            }
+            if (! pedals)
+                v->setTopLeftPosition (app.engine.getPosition (id) - Point<int> (NodeView::overhang, 0));
+        }
+
+    for (auto id : nodes)
+    {
+        view (id)->setCollapsed (app.engine.isCollapsed (id));
+        view (id)->refresh();
+    }
+
+    for (auto id : nodes)
+    {
+        auto* v = view (id);
+        if (dynamic_cast<BoardProcessor*> (app.engine.get (id)) != nullptr)
+        {
+            std::vector<NodeView*> row;
+            for (auto pedal : app.engine.getPedals (id))
+                row.push_back (view (pedal));
+            v->layoutPedals (row);
+        }
+        v->refresh();
+        v->repaint();
+        v->setSelected (id == selectedNode);
+    }
+
+    const auto& cables = app.engine.getCables();
+    const auto exists = [&cables] (const std::optional<Cable>& c) { return c && std::find (cables.begin(), cables.end(), *c) != cables.end(); };
+    if (! exists (selected))
+    {
+        selected.reset();
+        cableSelected = false;
+    }
+    if (! exists (hovered))
+        hovered.reset();
+    repaint();
+}
+
+void Canvas::refreshNodes()
+{
+    for (auto& [uid, v] : views)
+        v->refresh();
+}
+
+void Canvas::themeChanged()
+{
+    for (auto& [uid, v] : views)
+    {
+        const bool was = v->id == selectedNode;
+        v->setSelected (! was);     // forces the colours to be applied again
+        v->setSelected (was);
+    }
+    repaint();
+}
+
+void Canvas::tick()
+{
+    ++clock;
+    const bool visible = isShowing();
+    for (auto& [uid, v] : views)
+    {
+        v->updateMeters();
+        const auto level = v->outLevel();
+        auto& f = flows[uid];
+
+        // Signal has to stay away for a second: weak signals would make a dashed line flicker.
+        const bool before = f.signal;
+        f.quiet = level > 0.0007f ? 0 : juce::jmin (f.quiet + 1, 1000);
+        f.signal = level > 0.0015f || (f.signal && f.quiet < 30);
+
+        // Rises fast and falls slowly, from -66 dB on.
+        const auto last = f.loudness[(size_t) f.newest];
+        const auto target = juce::jlimit (0.0f, 1.0f, (juce::Decibels::gainToDecibels (level, -100.0f) + 66.0f) / 60.0f);
+        auto next = last + (target - last) * (target > last ? 0.5f : 0.08f);
+        if (target <= 0 && next < 0.004f)
+            next = 0;
+        f.newest = (f.newest + 1) % Flow::length;
+        f.loudness[(size_t) f.newest] = next;
+        f.still = next > 0 ? 0 : juce::jmin (f.still + 1, Flow::length + 1);
+
+        const bool changed = style == Signal::waves ? f.still <= Flow::length : style == Signal::dashes && f.signal != before;
+        if (visible && changed)
+            for (auto& c : app.engine.getCables())
+                if (c.src.uid == uid && carriesSignal (c))
+                    if (const auto path = pathOf (c); style != Signal::waves || (float) (f.still - 2) * waveSpeed <= path.getLength())
+                        if (path.getBounds().expanded (waveHeight).transformedBy (transform()).intersects (getLocalBounds().toFloat()))
+                            repaintAlong (path);
+    }
+}
+
+/** Only along the cable: the rectangle around it may cover many blocks. */
+void Canvas::repaintAlong (const juce::Path& cable)
+{
+    const auto points = pointsAlong (cable, 12.0f);
+    for (size_t i = 0; i + 1 < points.size(); i += 5)
+    {
+        auto area = Rectangle<float> (points[i], points[i + 1]);
+        for (auto j = i + 2; j <= juce::jmin (i + 5, points.size() - 1); ++j)
+            area = area.getUnion ({ points[j], points[j] });
+        repaint (area.expanded (waveHeight).transformedBy (transform()).getSmallestIntegerContainer().expanded (1));
+    }
+}
+
+float Canvas::Flow::at (float ticksAgo) const
+{
+    const auto age = juce::jlimit (0.0f, (float) length - 1.001f, ticksAgo);
+    const auto whole = (int) age;
+    const auto value = [this] (int n) { return loudness[(size_t) ((newest - n + length) % length)]; };
+    return value (whole) + (value (whole + 1) - value (whole)) * (age - (float) whole);
+}
+
+bool Canvas::hasSignal (NodeID source) const
+{
+    const auto it = flows.find (source.uid);
+    return it != flows.end() && it->second.signal;
+}
+
+float Canvas::waveAt (NodeID source, float distance) const
+{
+    const auto it = flows.find (source.uid);
+    if (it == flows.end())
+        return 0;
+    const auto loudness = it->second.at (distance / waveSpeed);
+    if (loudness <= 0)
+        return 0;
+    const auto phase = (distance - std::fmod ((float) (clock % 12000) * waveSpeed, waveLength)) / waveLength;
+    const auto swell = 0.5f + 0.5f * std::cos (phase * juce::MathConstants<float>::twoPi);
+    return loudness * swell * swell;
+}
+
+std::vector<Point<float>> Canvas::pointsAlong (const juce::Path& path, float step)
+{
+    std::vector<Point<float>> points;
+    float next = 0, done = 0;
+    Point<float> end;
+    for (juce::PathFlatteningIterator i (path, {}, 0.2f); i.next();)
+    {
+        const Point<float> a (i.x1, i.y1);
+        end = { i.x2, i.y2 };
+        const auto length = a.getDistanceFrom (end);
+        for (; next < done + length; next += step)
+            points.push_back (a + (end - a) * ((next - done) / length));
+        done += length;
+    }
+    if (done > 0)
+        points.push_back (end);
+    return points;
+}
+
+/** The outline of a line whose thickness follows the wave. */
+juce::Path Canvas::wavePath (const juce::Path& cable, NodeID source, float thickness) const
+{
+    constexpr float step = 3;
+    const auto points = pointsAlong (cable, step);
+    juce::Path outline;
+    if (points.size() < 2)
+        return outline;
+
+    std::vector<Point<float>> back;
+    for (size_t i = 0; i < points.size(); ++i)
+    {
+        const auto along = points[juce::jmin (i + 1, points.size() - 1)] - points[i == 0 ? 0 : i - 1];
+        const auto half = (thickness + waveHeight * waveAt (source, (float) i * step)) / 2;
+        const auto side = Point<float> (-along.y, along.x) * (half / juce::jmax (0.001f, along.getDistanceFromOrigin()));
+        i == 0 ? outline.startNewSubPath (points[i] + side) : outline.lineTo (points[i] + side);
+        back.push_back (points[i] - side);
+    }
+    for (auto p = back.rbegin(); p != back.rend(); ++p)
+        outline.lineTo (*p);
+    outline.closeSubPath();
+    return outline;
+}
+
+//==============================================================================
+void Canvas::select (NodeID id)
+{
+    id = visible (id);
+    selected.reset();
+    cableSelected = false;
+    selectedNode = id;
+    for (auto& [uid, v] : views)
+        v->setSelected (v->id == id);
+    if (auto* v = view (id))
+        (v->isPedal() ? v->getParentComponent() : v)->toFront (false);
+    grabKeyboardFocus();
+    repaint();
+}
+
+void Canvas::selectCable (std::optional<Cable> c)
+{
+    select ({});
+    selected = c;
+    cableSelected = c.has_value();
+    repaint();
+}
+
+void Canvas::highlight (std::optional<Cable> c)
+{
+    if (hovered != c)
+    {
+        hovered = c;
+        repaint();
+    }
+}
+
+void Canvas::removeNode (NodeID id)
+{
+    app.engine.beginEdit (id);
+    remove (id, true);
+    edited();
+}
+
+void Canvas::remove (NodeID id, bool joinNeighbours)
+{
+    const Engine::Batch batch (app.engine);
+    const auto board = app.engine.boardOf (id);
+    const auto before = NodeView::cardWidthFor (app.engine, board);
+    app.engine.remove (id, joinNeighbours);
+    if (board != NodeID())
+        makeRoom (board, before, NodeView::cardWidthFor (app.engine, board));
+}
+
+int Canvas::cardWidthOf (NodeID id) const
+{
+    const auto* v = view (id);
+    return v != nullptr ? v->getWidth() - NodeView::overhang * 2 : NodeView::cardWidth;
+}
+
+/** A block grows and shrinks to the right: what follows it moves along, if it has to when
+    growing, and if nothing is in the way when shrinking. */
+void Canvas::makeRoom (NodeID block, int widthBefore, int widthAfter, int height)
+{
+    auto& engine = app.engine;
+    const auto delta = widthAfter - widthBefore;
+    if (delta == 0)
+        return;
+
+    std::set<juce::uint32> behind;
+    const std::function<void (NodeID)> follow = [&] (NodeID n)
+    {
+        for (auto& c : engine.getCables())
+            if (c.src == n && behind.insert (c.dst.uid).second)
+                follow (c.dst);
+    };
+    follow (block);
+
+    const auto at = engine.getPosition (block);
+    // Shrinking pulls blocks closer exactly if growing again would push them away.
+    const Rectangle<int> reach (at.x, at.y, widthBefore + std::abs (delta), juce::jmax (260, height, view (block) != nullptr ? view (block)->getHeight() : 0));
+    std::vector<std::pair<NodeID, Rectangle<int>>> moving, staying;
+    bool overlaps = false;
+    for (auto id : engine.getNodes())
+    {
+        const auto* v = view (id);
+        if (id == block || engine.boardOf (id) != NodeID() || v == nullptr)
+            continue;
+        const auto p = engine.getPosition (id);
+        const Rectangle<int> area (p.x, p.y, cardWidthOf (id), v->getHeight());
+        const bool toTheRight = p.x >= at.x + widthBefore;
+        const bool connected = behind.count (id.uid) > 0;       // these also keep a distance
+        const bool touched = toTheRight && (connected ? reach.withWidth (reach.getWidth() + 24) : reach).intersects (area);
+        const bool moves = toTheRight && (connected || (delta > 0 && touched));
+        overlaps = overlaps || (touched && moves);
+        (moves ? moving : staying).push_back ({ id, area });
+    }
+
+    if (! overlaps)
+        return;
+    if (delta > 0)      // also take along what the moving blocks would cover
+        for (size_t i = 0; i < moving.size(); ++i)
+            for (size_t j = 0; j < staying.size();)
+                if (moving[i].second.translated (delta, 0).intersects (staying[j].second) && staying[j].second.getX() >= at.x + widthBefore)
+                {
+                    moving.push_back (staying[j]);
+                    staying.erase (staying.begin() + (std::ptrdiff_t) j);
+                }
+                else
+                    ++j;
+    if (delta < 0)
+        for (auto& [id, area] : moving)
+            for (auto& [other, there] : staying)
+                if (area.translated (delta, 0).expanded (12).intersects (there))
+                    return;
+    for (auto& [id, area] : moving)
+        engine.setPosition (id, area.getPosition() + Point<int> (delta, 0));
+}
+
+/** Moves blocks down that are covered by this one, and those covered by them. */
+void Canvas::pushDown (NodeID block)
+{
+    auto& engine = app.engine;
+    std::vector<NodeID> open { block };
+    for (int steps = 0; ! open.empty() && steps < 1000; ++steps)
+    {
+        const auto id = open.back();
+        open.pop_back();
+        const auto area = [&] (NodeID n) { return Rectangle<int> (engine.getPosition (n).x, engine.getPosition (n).y, cardWidthOf (n), view (n)->getHeight()); };
+        const auto above = area (id);
+        for (auto other : engine.getNodes())
+            if (other != id && other != block && engine.boardOf (other) == NodeID())
+                if (const auto a = area (other); (id != block || a.getY() >= above.getY()) && a.intersects (above))
+                {
+                    engine.setPosition (other, { a.getX(), (above.getBottom() + 24 + grid - 1) / grid * grid });
+                    open.push_back (other);
+                }
+    }
+}
+
+/** Changes the size of a block and moves others out of its way. */
+void Canvas::reshape (NodeID id, const std::function<void()>& change)
+{
+    const auto before = NodeView::cardWidthFor (app.engine, id);
+    const auto height = view (id)->getHeight();
+    change();
+    sync();
+    makeRoom (id, before, NodeView::cardWidthFor (app.engine, id), height);
+    sync();
+    pushDown (id);
+    sync();
+}
+
+void Canvas::toggleVertical (NodeID board)
+{
+    auto& engine = app.engine;
+    if (dynamic_cast<BoardProcessor*> (engine.get (board)) == nullptr)
+        return;
+    engine.beginEdit();
+    reshape (board, [&] { engine.setVertical (board, ! engine.isVertical (board)); });
+    select (board);
+    edited();
+}
+
+void Canvas::toggleCollapsed (NodeID id)
+{
+    auto& engine = app.engine;
+    if (engine.get (id) == nullptr)
+        return;
+
+    engine.beginEdit();
+    const auto outer = engine.boardOf (id) != NodeID() ? engine.boardOf (id) : id;
+    reshape (outer, [&] { engine.setCollapsed (id, ! engine.isCollapsed (id)); });
+    select (id);
+    edited();
+}
+
+//==============================================================================
+bool Canvas::fitsBoard (const String& what)
+{
+    return what.startsWith ("nam:") || what.startsWith ("ir:") || what.startsWith ("plugin:")
+        || what == "block:nam" || what == "block:cab" || what == "block:gate";
+}
+
+bool Canvas::addPedal (NodeID board, int slot, const String& what, NodeID replace)
+{
+    auto& engine = app.engine;
+    if (! fitsBoard (what) || engine.get (board) == nullptr || (replace != NodeID() && engine.boardOf (replace) != board))
+        return false;
+    auto p = make (what);       // a plugin may take a while to load: keep playing until it's here
+    if (p == nullptr)
+        return false;
+
+    engine.beginEdit (replace);
+    NodeID id;
+    {
+        const Engine::Batch batch (engine);
+        const auto before = NodeView::cardWidthFor (engine, board);
+        if (replace != NodeID())
+        {
+            slot = engine.pedalIndex (replace);
+            engine.remove (replace, false);
+        }
+        id = engine.addPedal (std::move (p), board, slot);
+        makeRoom (board, before, NodeView::cardWidthFor (engine, board));
+    }
+    pushDown (board);       // it may have become higher
+    sync();
+    select (id);
+    edited();
+    return true;
+}
+
+void Canvas::movePedal (NodeID id, int direction)
+{
+    const auto to = app.engine.pedalIndex (id) + direction;
+    if (! juce::isPositiveAndBelow (to, (int) app.engine.getPedals (app.engine.boardOf (id)).size()))
+        return;
+    app.engine.beginEdit();
+    app.engine.movePedal (id, to);
+    select (id);
+    edited();
+}
+
+void Canvas::showPedalMenu (NodeID board, int slot, NodeID replace, juce::Component* target)
+{
+    std::vector<String> items;
+    auto menu = effectMenu (items, true, false);
+    menu.showMenuAsync (target != nullptr ? juce::PopupMenu::Options().withTargetComponent (target) : juce::PopupMenu::Options(),
+                        [safe = SafePointer<Canvas> (this), items, board, slot, replace] (int chosen)
+    {
+        if (safe != nullptr && chosen > 0)
+            safe->addPedal (board, slot, items[(size_t) chosen - 1], replace);
+    });
+}
+
+void Canvas::deleteSelection()
+{
+    if (selectedNode != NodeID())
+    {
+        removeNode (selectedNode);
+    }
+    else if (selected)
+    {
+        app.engine.beginEdit();
+        app.engine.disconnect (*selected);
+        edited();
+    }
+}
+
+Point<int> Canvas::snapped (Point<int> p) const
+{
+    const auto snap = [] (int v) { return juce::roundToInt ((double) v / grid) * grid; };
+    return { snap (p.x), snap (p.y) };
+}
+
+void Canvas::moveNode (NodeView& v, Point<int> topLeft)
+{
+    const auto p = snapped (topLeft + Point<int> (NodeView::overhang, 0));
+    app.engine.setPosition (v.id, p);
+    v.setTopLeftPosition (p - Point<int> (NodeView::overhang, 0));
+    repaint();
+}
+
+void Canvas::showNodeMenu (NodeID id)
+{
+    auto* p = app.engine.get (id);
+    if (p == nullptr)
+        return;
+
+    juce::PopupMenu m;
+    m.addItem (1, p->bypassMode == RigProcessor::Bypass::mute ? "Mute" : "Bypass", p->bypassMode != RigProcessor::Bypass::none, p->bypassed);
+
+    const bool collapsed = app.engine.isCollapsed (id);
+    m.addItem (7, collapsed ? "Expand" : "Collapse");
+    if (p->kind == "board")
+    {
+        m.addItem (9, "In a row", true, ! app.engine.isVertical (id));
+        m.addItem (10, "In a column", true, app.engine.isVertical (id));
+    }
+    if (auto* plugin = dynamic_cast<PluginProcessor*> (p))
+        m.addItem (8, "Open editor", plugin->getInstance() != nullptr);
+
+    // Effects for a board: directly in this menu, with the place in the row.
+    struct Place { int slot; NodeID replace; };
+    std::vector<String> items;
+    std::vector<Place> places;
+    const auto offer = [&] (const char* name, Place place)
+    {
+        std::vector<String> some;
+        const auto first = (int) items.size();
+        auto sub = effectMenu (some, true, false);
+        // Every submenu needs its own ids: 100, 101, ...
+        const std::function<void (juce::PopupMenu&)> shift = [&] (juce::PopupMenu& menu)
+        {
+            for (juce::PopupMenu::MenuItemIterator it (menu); it.next();)
+            {
+                auto& item = it.getItem();
+                if (item.subMenu != nullptr)
+                    shift (*item.subMenu);
+                else if (item.itemID > 0)
+                    item.itemID += 99 + first;
+            }
+        };
+        shift (sub);
+        for (auto& i : some)
+        {
+            items.push_back (i);
+            places.push_back (place);
+        }
+        m.addSubMenu (name, sub);
+    };
+
+    const auto board = p->kind == "board" ? id : app.engine.boardOf (id);
+    if (app.engine.boardOf (id) != NodeID())
+    {
+        const auto index = app.engine.pedalIndex (id);
+        m.addSeparator();
+        offer ("Change to", { index, id });
+        offer ("Add before", { index, {} });
+        offer ("Add after", { index + 1, {} });
+        m.addSeparator();
+        const bool column = app.engine.isVertical (board);
+        m.addItem (5, column ? "Move up" : "Move left", index > 0);
+        m.addItem (6, column ? "Move down" : "Move right", index + 1 < (int) app.engine.getPedals (board).size());
+        m.addSeparator();
+        m.addItem (4, "Remove");
+    }
+    else
+    {
+        if (board == id)
+            offer ("Add effect at the end", { (int) app.engine.getPedals (id).size(), {} });
+        m.addItem (2, "Disconnect all cables");
+        m.addSeparator();
+        m.addItem (3, "Remove, keep the chain connected");
+        m.addItem (4, "Remove with its cables");
+    }
+
+    m.showMenuAsync ({}, [safe = SafePointer<Canvas> (this), id, board, items, places] (int chosen)
+    {
+        if (safe == nullptr || chosen == 0)
+            return;
+        auto& engine = safe->app.engine;
+        auto* q = engine.get (id);
+        if (q == nullptr)
+            return;
+
+        if (chosen >= 100)
+        {
+            const auto n = (size_t) chosen - 100;
+            safe->addPedal (board, places[n].slot, items[n], places[n].replace);
+            return;
+        }
+        if (chosen == 7)
+        {
+            safe->toggleCollapsed (id);
+            return;
+        }
+        if (chosen == 9 || chosen == 10)
+        {
+            if (engine.isVertical (id) != (chosen == 10))
+                safe->toggleVertical (id);
+            return;
+        }
+        if (chosen == 8)
+        {
+            safe->app.openEditor (id);
+            return;
+        }
+        if (chosen == 5 || chosen == 6)
+        {
+            safe->movePedal (id, chosen == 5 ? -1 : 1);
+            return;
+        }
+
+        engine.beginEdit (chosen >= 3 ? id : NodeID());
+        if (chosen == 1)
+        {
+            q->bypassed = ! q->bypassed;
+            engine.syncBoards();
+        }
+        else if (chosen == 2)
+        {
+            const Engine::Batch batch (engine);
+            for (auto& c : std::vector<Cable> (engine.getCables()))
+                if (c.src == id || c.dst == id)
+                    engine.disconnect (c);
+        }
+        else
+            safe->remove (id, chosen == 3);
+        safe->refreshNodes();
+        safe->edited();
+    });
+}
+
+//==============================================================================
+/** ──╮
+      ╰──  or a detour when the target lies to the left. */
+juce::Path Canvas::cablePath (Point<int> from, Point<int> to) const
+{
+    const auto a = from.toFloat(), b = to.toFloat();
+
+    if (bent)
+    {
+        // Like a real cable: it leaves and arrives horizontally. The further, the wider the bend.
+        const auto distance = b.x - a.x;
+        const auto reach = distance >= 0 ? juce::jlimit (30.0f, 260.0f, distance * 0.6f + std::abs (b.y - a.y) * 0.15f)
+                                         : juce::jlimit (90.0f, 260.0f, 90.0f - distance * 0.4f);
+        juce::Path p;
+        p.startNewSubPath (a);
+        if (distance < 0 && std::abs (b.y - a.y) < 80)      // over the blocks instead of behind them
+        {
+            const Point<float> top ((a.x + b.x) / 2, juce::jmin (a.y, b.y) - 60);
+            p.cubicTo (a.x + 80, a.y, a.x + 80, top.y, top.x, top.y);
+            p.cubicTo (b.x - 80, top.y, b.x - 80, b.y, b.x, b.y);
+            return p;
+        }
+        p.cubicTo (a.x + reach, a.y, b.x - reach, b.y, b.x, b.y);
+        return p;
+    }
+
+    std::vector<Point<float>> points { a };
+    constexpr float stub = 18;
+
+    if (b.x >= a.x + stub * 2)
+    {
+        const auto middle = std::floor ((a.x + b.x) / 2) + 0.5f;
+        points.push_back ({ middle, a.y });
+        points.push_back ({ middle, b.y });
+    }
+    else
+    {
+        const auto between = std::abs (a.y - b.y) > 60 ? std::floor ((a.y + b.y) / 2) + 0.5f : juce::jmin (a.y, b.y) - 34;
+        points.push_back ({ a.x + stub, a.y });
+        points.push_back ({ a.x + stub, between });
+        points.push_back ({ b.x - stub, between });
+        points.push_back ({ b.x - stub, b.y });
+    }
+    points.push_back (b);
+
+    juce::Path p;
+    p.startNewSubPath (points.front());
+    for (size_t i = 1; i < points.size(); ++i)
+        p.lineTo (points[i]);
+    return p.createPathWithRoundedCorners (6.0f);
+}
+
+juce::Path Canvas::pathOf (const Cable& c) const
+{
+    const auto *a = view (c.src), *b = view (c.dst);
+    if (a == nullptr || b == nullptr)
+        return {};
+    return cablePath (a->portPosition (false, c.srcPort), b->portPosition (true, c.dstPort));
+}
+
+void Canvas::paintCables (juce::Graphics& g)
+{
+    const auto line = [&g] (const juce::Path& p, float thickness, bool dim = false)
+    {
+        g.setColour (dim ? theme::dim() : theme::ink());
+        g.strokePath (p, juce::PathStrokeType (thickness));
+    };
+
+    for (auto& c : app.engine.getCables())
+    {
+        const auto p = pathOf (c);
+        if (! g.clipRegionIntersects (p.getBounds().getSmallestIntegerContainer().expanded (6)))
+            continue;
+
+        const bool strong = (selected && *selected == c) || (hovered && *hovered == c);
+        const bool open = carriesSignal (c);
+        if (style == Signal::waves && open)
+        {
+            g.setColour (theme::ink());
+            const auto it = flows.find (c.src.uid);
+            if (it != flows.end() && it->second.still <= Flow::length)
+                g.fillPath (wavePath (p, c.src, strong ? 3.0f : 1.4f));
+            else
+                line (p, strong ? 3.0f : 1.4f);
+        }
+        else if (strong || style != Signal::dashes || (open && hasSignal (c.src)))
+        {
+            line (p, strong ? 3.0f : 1.4f, ! open && ! strong);
+        }
+        else    // silence, like "- - -"
+        {
+            juce::Path dashed;
+            const float pattern[] = { 5.0f, 4.0f };
+            juce::PathStrokeType (1.0f).createDashedStroke (dashed, p, pattern, 2);
+            g.setColour (theme::dim());
+            g.fillPath (dashed);
+        }
+    }
+
+    if (pending)
+        if (const auto* v = view (pending->node))
+        {
+            const auto port = v->portPosition (pending->fromInput, pending->port);
+            line (pending->fromInput ? cablePath (pending->at, port) : cablePath (port, pending->at), 1.4f);
+        }
+}
+
+void Canvas::paint (juce::Graphics& g)
+{
+    g.fillAll (theme::paper());
+
+    // A grid of dots, as wide as four snapping steps.
+    auto step = (float) grid * 4 * zoom;
+    while (step < 14)
+        step *= 2;
+    g.setColour (theme::faint());
+    const auto clip = g.getClipBounds().toFloat();      // waves repaint often, so do no more than needed
+    const auto first = [step] (float start, float from) { return start + std::floor ((from - start) / step) * step; };
+    juce::RectangleList<float> dots;
+    for (auto y = first (origin().y, clip.getY()); y < clip.getBottom(); y += step)
+        for (auto x = first (origin().x, clip.getX()); x < clip.getRight(); x += step)
+            dots.addWithoutMerging ({ x, y, 1.0f, 1.0f });
+    g.fillRectList (dots);
+
+    {
+        const juce::Graphics::ScopedSaveState saved (g);
+        g.addTransform (transform());
+        paintCables (g);
+    }
+
+    if (views.empty())
+    {
+        g.setColour (theme::dim());
+        const char* lines[] = { "┌─────────┐    ┌─────────┐    ┌─────────┐",
+                                "│  INPUT  ├────┤   NAM   ├────┤ OUTPUT  │",
+                                "└─────────┘    └─────────┘    └─────────┘",
+                                "",
+                                "Right-click to add blocks, or choose File > New rig" };
+        auto row = getLocalBounds().withSizeKeepingCentre (getWidth(), 80).withHeight (16);
+        for (auto* l : lines)
+        {
+            const auto s = theme::utf (l);
+            theme::text (g, s, ((float) getWidth() - theme::cell() * (float) s.length()) / 2, row);
+            row.translate (0, 16);
+        }
+    }
+}
+
+bool Canvas::isPortUsed (NodeID id, bool input, int port) const
+{
+    for (auto& c : app.engine.getCables())
+        if (input ? c.dst == id && c.dstPort == port : c.src == id && c.srcPort == port)
+            return true;
+    return false;
+}
+
+std::optional<Cable> Canvas::cableAt (Point<int> p) const
+{
+    for (auto& c : app.engine.getCables())
+    {
+        const auto path = pathOf (c);
+        Point<float> nearest;
+        path.getNearestPoint (p.toFloat(), nearest);
+        if (nearest.getDistanceFrom (p.toFloat()) < 7.0f)
+            return c;
+    }
+    return {};
+}
+
+//==============================================================================
+void Canvas::startCable (NodeID id, bool fromInput, int port)
+{
+    const auto* v = view (id);
+    if (v == nullptr)
+        return;
+
+    if (fromInput)      // grabbing a connected input picks up the end of its cable
+        for (auto& c : app.engine.getCables())
+            if (c.dst == id && c.dstPort == port)
+            {
+                const auto taken = c;
+                app.engine.beginEdit();
+                app.engine.disconnect (taken);
+                pending = Pending { taken.src, false, taken.srcPort, v->portPosition (true, port), true };
+                return;
+            }
+
+    pending = Pending { id, fromInput, port, v->portPosition (fromInput, port) };
+}
+
+void Canvas::moveCable (Point<int> at)
+{
+    if (pending)
+    {
+        pending->at = at;
+        repaint();
+    }
+}
+
+void Canvas::finishCable (Point<int> at)
+{
+    if (! pending)
+        return;
+    const auto p = *pending;
+    pending.reset();
+    repaint();
+
+    for (auto& [uid, v] : views)
+    {
+        if (v->isPedal())
+            continue;
+        const auto local = at - v->getPosition();
+        auto port = v->portAt (local, ! p.fromInput);
+        const auto* q = app.engine.get (v->id);
+
+        // Dropping anywhere on a block with a single matching port is good enough,
+        // and on an output it means stereo.
+        if (port < 0 && v->card().contains (local) && q != nullptr && v->id != p.node
+             && ((p.fromInput ? q->numOutPorts : q->numInPorts) == 1 || (! p.fromInput && q->kind == "output")))
+            port = 0;
+        if (port < 0)
+            continue;
+
+        const Cable c = p.fromInput ? Cable { v->id, port, p.node, p.port } : Cable { p.node, p.port, v->id, port };
+        if (app.engine.canConnect (c))
+        {
+            if (! p.changed)
+                app.engine.beginEdit();
+            app.engine.connect (c);
+            edited();
+            return;
+        }
+        else if (v->id != p.node)
+        {
+            app.say ("Can't connect these: it would create a loop, or they are connected already");
+        }
+        break;
+    }
+    if (p.changed)
+        edited();
+}
+
+//==============================================================================
+Point<int> Canvas::freeSpot (Point<int> wanted, NodeID ignore) const
+{
+    const auto* self = view (ignore);
+    const auto size = self != nullptr ? self->getLocalBounds() : Rectangle<int> (NodeView::cardWidth, 180);
+
+    for (int tries = 0; tries < 40; ++tries)
+    {
+        const auto area = size.withPosition (wanted).expanded (8);
+        const NodeView* blocker = nullptr;
+        for (auto& [uid, v] : views)
+            if (v->id != ignore && ! v->isPedal() && v->getBounds().intersects (area))
+                blocker = v.get();
+        if (blocker == nullptr)
+            break;
+        wanted.y = blocker->getBottom() + grid * 2;
+    }
+    return snapped (wanted);
+}
+
+std::unique_ptr<RigProcessor> Canvas::make (const String& what)
+{
+    const auto kind = what.upToFirstOccurrenceOf (":", false, false);
+    const auto value = what.fromFirstOccurrenceOf (":", false, false);
+
+    if (kind == "block")
+        return Engine::createBuiltIn (value);
+    if (kind == "nam")
+    {
+        auto p = std::make_unique<NamProcessor>();
+        p->load (juce::File (value));
+        return p;
+    }
+    if (kind == "ir")
+    {
+        auto p = std::make_unique<CabProcessor>();
+        p->load (juce::File (value));
+        return p;
+    }
+    if (kind == "plugin")
+        if (const auto d = app.catalog.find (value))
+        {
+            String error;
+            auto instance = app.catalog.create (*d, app.engine.getSampleRate(), error);
+            auto p = std::make_unique<PluginProcessor> (*d, std::move (instance), error);
+            if (p->errorText().isNotEmpty())
+                app.say (p->displayName() + ": " + p->errorText());
+            return p;
+        }
+    return {};
+}
+
+void Canvas::addItem (const String& what, std::optional<Point<int>> at)
+{
+    auto& engine = app.engine;
+
+    // With a pedal selected, effects go behind it; with a board selected, to its end.
+    if (! at && fitsBoard (what))
+    {
+        if (const auto board = engine.boardOf (selectedNode); board != NodeID())
+        {
+            addPedal (board, engine.pedalIndex (selectedNode) + 1, what);
+            return;
+        }
+        if (dynamic_cast<BoardProcessor*> (engine.get (selectedNode)) != nullptr)
+        {
+            addPedal (selectedNode, (int) engine.getPedals (selectedNode).size(), what);
+            return;
+        }
+    }
+
+    engine.beginEdit();
+
+    if (at)
+    {
+        const auto cable = cableAt (*at);
+        const auto id = create (what, snapped (*at - Point<int> (NodeView::cardWidth / 2, 13)));
+        if (cable)
+            engine.insertInto (*cable, id);
+        select (id);
+        edited();
+        return;
+    }
+
+    // Find where the chain should continue.
+    std::optional<Cable> into;
+    NodeID after = engine.boardOf (selectedNode) != NodeID() ? engine.boardOf (selectedNode) : selectedNode;
+    const auto* anchor = engine.get (after);
+
+    if (selected)
+    {
+        into = selected;
+        after = selected->src;
+    }
+    else if (anchor == nullptr || anchor->numOutPorts == 0)
+    {
+        // Nothing useful selected: use the cable that leads to the output.
+        for (auto& c : engine.getCables())
+            if (const auto* d = engine.get (c.dst); d->kind == "output" && (anchor == nullptr || c.dst == after))
+            {
+                into = c;
+                break;
+            }
+        after = into ? into->src : NodeID();
+    }
+
+    const auto middle = toSurface (getLocalBounds().getCentre()) - Point<int> (NodeView::cardWidth / 2, 90);
+    const auto id = create (what, {});
+    const auto* p = engine.get (id);
+    if (p == nullptr)
+        return;
+
+    if (after == NodeID() || p->numInPorts == 0)
+    {
+        engine.setPosition (id, freeSpot (snapped (middle), id));
+        sync();
+        select (id);
+        edited();
+        return;
+    }
+
+    const Engine::Batch batch (engine);
+    const auto start = engine.getPosition (after);
+    const auto spot = start + Point<int> (cardWidthOf (after) + 48, 0);
+    std::vector<Cable> outgoing;
+    if (into)
+        outgoing.push_back (*into);
+    else
+        for (auto& c : engine.getCables())
+            if (c.src == after && c.srcPort == 0)
+                outgoing.push_back (c);
+
+    if (p->numOutPorts > 0 && ! outgoing.empty())
+    {
+        // Splice in: move everything behind it to the right, if there is no room.
+        int nearest = Engine::farthest;
+        for (auto& c : outgoing)
+            nearest = juce::jmin (nearest, engine.getPosition (c.dst).x);
+        if (const auto shift = spot.x + NodeView::cardWidth + 48 - nearest; shift > 0)
+        {
+            std::set<juce::uint32> behind;
+            const std::function<void (NodeID)> follow = [&] (NodeID n)
+            {
+                if (behind.insert (n.uid).second)
+                    for (auto& c : engine.getCables())
+                        if (c.src == n)
+                            follow (c.dst);
+            };
+            for (auto& c : outgoing)
+                follow (c.dst);
+            for (auto uid : behind)
+                engine.setPosition (NodeID (uid), snapped (engine.getPosition (NodeID (uid)) + Point<int> (shift, 0)));
+        }
+
+        const auto port = outgoing.front().srcPort;
+        for (auto& c : outgoing)
+            engine.disconnect (c);
+        engine.connect ({ after, port, id, 0 });
+        for (auto& c : outgoing)
+            engine.connect ({ id, 0, c.dst, c.dstPort });
+        engine.setPosition (id, snapped (spot));
+    }
+    else
+    {
+        engine.connect ({ after, 0, id, 0 });
+        engine.setPosition (id, spot);
+    }
+
+    sync();
+    engine.setPosition (id, freeSpot (engine.getPosition (id), id));
+    select (id);
+    edited();
+}
+
+/** The ids of the menu are positions in `items`, counted from 1. */
+juce::PopupMenu Canvas::effectMenu (std::vector<String>& items, bool pedalsOnly, bool withDevices) const
+{
+    juce::PopupMenu menu, plugins, vendor;
+    const auto add = [&items] (juce::PopupMenu& m, const String& name, const String& what)
+    {
+        items.push_back (what);
+        m.addItem ((int) items.size(), name);
+    };
+
+    for (auto& [kind, title] : Engine::builtInKinds())
+        if (pedalsOnly ? fitsBoard ("block:" + kind) : withDevices || (kind != "input" && kind != "output"))
+            add (menu, title, "block:" + kind);
+
+    String maker;
+    for (auto& d : app.catalog.getEffects())
+    {
+        if (d.manufacturerName != maker && vendor.getNumItems() > 0)
+        {
+            plugins.addSubMenu (maker, vendor);
+            vendor.clear();
+        }
+        maker = d.manufacturerName;
+        add (vendor, d.name + (d.pluginFormatName == "AudioUnit" ? " (AU)" : " (" + d.pluginFormatName + ")"),
+             "plugin:" + d.createIdentifierString());
+    }
+    if (vendor.getNumItems() > 0)
+        plugins.addSubMenu (maker, vendor);
+
+    menu.addSeparator();
+    menu.addSubMenu (plugins.getNumItems() > 0 ? "Plugins" : "Plugins (scan them on the left first)", plugins, plugins.getNumItems() > 0);
+    return menu;
+}
+
+void Canvas::showAddMenu (Point<int> at, std::optional<Cable> into)
+{
+    std::vector<String> items;
+    auto menu = effectMenu (items, false, ! into);
+    if (into)
+    {
+        menu.addSeparator();
+        menu.addItem (-1, "Remove cable");
+        menu.addItem (-2, "Bent cables", true, bent);
+    }
+
+    menu.showMenuAsync ({}, [safe = SafePointer<Canvas> (this), items, at, into] (int chosen)
+    {
+        if (safe == nullptr || chosen == 0)
+            return;
+        if (chosen == -2)
+        {
+            if (safe->onBendCables)
+                safe->onBendCables (! safe->bent);
+        }
+        else if (chosen < 0)
+        {
+            safe->selectCable (into);
+            safe->deleteSelection();
+        }
+        else if (into)
+        {
+            safe->selectCable (into);
+            safe->addItem (items[(size_t) chosen - 1]);
+        }
+        else
+        {
+            safe->addItem (items[(size_t) chosen - 1], at);
+        }
+    });
+}
+
+//==============================================================================
+/** Orders the blocks in columns, from the inputs to the outputs. */
+void Canvas::arrange()
+{
+    auto& engine = app.engine;
+    auto nodes = engine.getNodes();
+    std::erase_if (nodes, [&] (NodeID id) { return engine.boardOf (id) != NodeID(); });
+    const auto& cables = engine.getCables();
+    if (nodes.empty())
+        return;
+
+    engine.beginEdit();
+    std::map<juce::uint32, int> depth;
+    for (size_t pass = 0; pass < nodes.size(); ++pass)      // longest path from an input
+        for (auto& c : cables)
+            depth[c.dst.uid] = juce::jmax (depth[c.dst.uid], depth[c.src.uid] + 1);
+
+    std::map<int, std::vector<NodeID>> columns;
+    for (auto id : nodes)
+        columns[depth[id.uid]].push_back (id);
+
+    int x = 24;
+    std::map<juce::uint32, float> centre;
+    for (auto& [column, list] : columns)
+    {
+        // Each block wants to sit level with the ports that feed it.
+        std::vector<std::pair<float, NodeID>> order;
+        for (auto id : list)
+        {
+            float sum = 0;
+            int count = 0;
+            for (auto& c : cables)
+                if (c.dst == id)
+                {
+                    sum += centre[c.src.uid] + (float) c.srcPort * 40;
+                    ++count;
+                }
+            order.push_back ({ count > 0 ? sum / (float) count : (float) engine.getPosition (id).y, id });
+        }
+        std::stable_sort (order.begin(), order.end(), [] (auto& a, auto& b) { return a.first < b.first; });
+
+        int y = 24;
+        for (auto& [ignored, id] : order)
+        {
+            engine.setPosition (id, snapped ({ x, y }));
+            const auto height = view (id) != nullptr ? view (id)->getHeight() : 180;
+            centre[id.uid] = (float) y;
+            y += height + 28;
+        }
+
+        int widest = 0;
+        for (auto id : list)
+            widest = juce::jmax (widest, cardWidthOf (id));
+        x += widest + 60;
+    }
+
+    sync();
+    showAll();
+    edited();
+}
+
+void Canvas::showAll()
+{
+    Rectangle<int> all;
+    for (auto& [uid, v] : views)
+        if (! v->isPedal())
+            all = all.isEmpty() ? v->getBounds() : all.getUnion (v->getBounds());
+    if (all.isEmpty() || getWidth() < 50)
+        return;
+
+    all = all.expanded (30);
+    const auto z = juce::jlimit (minZoom, 1.0f, juce::jmin ((float) getWidth() / (float) all.getWidth(),
+                                                        (float) getHeight() / (float) all.getHeight()));
+    setView (getLocalBounds().toFloat().getCentre() - all.toFloat().getCentre() * z, z);
+}
+
+void Canvas::setView (Point<float> newOffset, float newZoom)
+{
+    zoom = juce::jlimit (minZoom, 2.0f, newZoom);
+    offset = newOffset;     // exact, or the errors of many small steps add up
+    for (auto& [uid, v] : views)
+        if (! v->isPedal())
+            v->setTransform (transform());
+    repaint();
+}
+
+Point<int> Canvas::toSurface (Point<int> p) const
+{
+    return ((p.toFloat() - origin()) / zoom).roundToInt();
+}
+
+void Canvas::resized() {}
+
+void Canvas::follow (Point<int> pointer)
+{
+    const auto inside = getLocalBounds().reduced (6);
+    if (inside.isEmpty() || inside.contains (pointer))
+        return;
+    const auto speed = [] (int beyond) { return (float) juce::jlimit (-24, 24, beyond / 3); };
+    const auto away = pointer - inside.getConstrainedPoint (pointer);
+    const auto step = [&] (int v) { return v == 0 ? 0.0f : speed (v + (v > 0 ? 12 : -12)); };
+    setView (offset - Point<float> (step (away.x), step (away.y)), zoom);
+}
+
+//==============================================================================
+void Canvas::edited()
+{
+    for (auto& [uid, v] : views)        // a switch names what is connected to it
+        if (dynamic_cast<SwitchProcessor*> (app.engine.get (v->id)) != nullptr)
+            v->refresh();
+    if (onEdit)
+        onEdit();
+}
+
+void Canvas::setSwitch (NodeID id, int position)
+{
+    auto* s = dynamic_cast<SwitchProcessor*> (app.engine.get (id));
+    if (s == nullptr)
+        return;
+    if (s->position() != position)
+    {
+        app.engine.beginEdit();
+        s->params[0]->value = (float) position;
+        edited();
+        repaint();
+    }
+    if (auto* v = view (id))
+        v->refresh();
+}
+
+bool Canvas::pressSwitchKey (juce::juce_wchar key)
+{
+    if (key <= ' ')
+        return false;
+    for (auto id : app.engine.getNodes())
+        if (const auto position = app.engine.switchKeys (id).indexOfChar (juce::CharacterFunctions::toUpperCase (key)); position >= 0)
+        {
+            setSwitch (id, position);
+            return true;
+        }
+    return false;
+}
+
+bool Canvas::carriesSignal (const Cable& c) const
+{
+    auto* s = dynamic_cast<SwitchProcessor*> (app.engine.get (c.src));
+    return s == nullptr || s->choosesInput || s->position() == c.srcPort;
+}
+
+//==============================================================================
+void Canvas::mouseDown (const juce::MouseEvent& e)
+{
+    const auto at = toSurface (e.getPosition());
+    const auto cable = cableAt (at);
+    panStart = offset;
+
+    selectCable (cable);
+    if (e.mods.isPopupMenu())
+        showAddMenu (at, cable);
+}
+
+void Canvas::mouseDrag (const juce::MouseEvent& e)
+{
+    if (! e.mods.isPopupMenu())
+        setView (panStart + e.getOffsetFromDragStart().toFloat(), zoom);
+}
+
+void Canvas::mouseMove (const juce::MouseEvent& e) { highlight (cableAt (toSurface (e.getPosition()))); }
+
+/** The wheel zooms towards the pointer; with shift or cmd it moves the canvas. */
+void Canvas::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+{
+    if (e.mods.isAnyMouseButtonDown())      // a drag relies on the view it started with
+        return;
+
+    if (e.mods.isShiftDown() || e.mods.isCommandDown())
+    {
+        setView (offset + Point<float> (w.deltaX, w.deltaY) * 500.0f, zoom);
+        return;
+    }
+
+    // Turning the wheel away zooms in, also when macOS is set to "natural" scrolling.
+    const auto turn = juce::jlimit (-0.25f, 0.25f, w.isReversed ? -w.deltaY : w.deltaY);
+    if (! juce::exactlyEqual (turn, 0.0f))
+        mouseMagnify (e, std::exp (turn * 3.0f));
+}
+
+void Canvas::mouseMagnify (const juce::MouseEvent& e, float factor)
+{
+    const auto centre = e.getEventRelativeTo (this).position;
+    const auto next = juce::jlimit (minZoom, 2.0f, zoom * factor);
+    setView (centre - (centre - offset) * (next / zoom), next);
+}
+
+//==============================================================================
+void Canvas::itemDragMove (const SourceDetails& d) { highlight (cableAt (toSurface (d.localPosition))); }
+void Canvas::itemDragExit (const SourceDetails&)   { highlight ({}); }
+
+void Canvas::itemDropped (const SourceDetails& d)
+{
+    highlight ({});
+    const auto what = d.description.toString();
+    const auto at = toSurface (d.localPosition);
+
+    // Dropping a file on a block that can play it replaces the file.
+    if (auto* v = viewAt (at))
+    {
+        const juce::File dropped (what.fromFirstOccurrenceOf (":", false, false));
+        auto* p = app.engine.get (v->id);
+        auto* nam = dynamic_cast<NamProcessor*> (p);
+        auto* cab = dynamic_cast<CabProcessor*> (p);
+
+        if ((nam != nullptr && what.startsWith ("nam:")) || (cab != nullptr && what.startsWith ("ir:")))
+        {
+            app.engine.beginEdit();
+            if (nam != nullptr)
+                nam->load (dropped);
+            else
+                cab->load (dropped);
+            v->refresh();
+            select (v->id);
+            edited();
+            return;
+        }
+
+        const auto board = v->isPedal() ? v->board : v->id;
+        if (dynamic_cast<BoardProcessor*> (app.engine.get (board)) != nullptr && fitsBoard (what))
+        {
+            const auto* row = view (board);
+            addPedal (board, row->slotAt (at - row->getPosition()), what);
+            return;
+        }
+    }
+    addItem (what, at);
+}
+
+static String itemFor (const juce::File& f)
+{
+    if (f.hasFileExtension ("nam"))           return "nam:" + f.getFullPathName();
+    if (f.hasFileExtension ("wav;aif;aiff"))  return "ir:" + f.getFullPathName();
+    return {};
+}
+
+bool Canvas::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    for (auto& f : files)
+        if (juce::File (f).hasFileExtension ("nam;wav;aif;aiff;namrig"))
+            return true;
+    return false;
+}
+
+void Canvas::filesDropped (const juce::StringArray& files, int x, int y)
+{
+    const Point<int> at (x, y);
+    int count = 0;
+    for (auto& path : files)
+    {
+        const juce::File f (path);
+        if (f.hasFileExtension ("namrig"))
+        {
+            if (onOpenRig)
+                onOpenRig (f);
+            return;
+        }
+        if (const auto item = itemFor (f); item.isNotEmpty())
+        {
+            const bool whole = dynamic_cast<BoardProcessor*> (app.engine.get (selectedNode)) != nullptr;    // collapsed
+            const auto board = whole ? selectedNode : app.engine.boardOf (selectedNode);
+            if (count++ == 0)
+            {
+                itemDropped ({ item, nullptr, at });
+                continue;
+            }
+            if (board != NodeID())      // the first one went to a pedalboard
+            {
+                addPedal (board, whole ? (int) app.engine.getPedals (board).size() : app.engine.pedalIndex (selectedNode) + 1, item);
+                continue;
+            }
+            // Further files go below, each in a block of its own.
+            app.engine.beginEdit();
+            const auto id = create (item, {});
+            app.engine.setPosition (id, snapped (toSurface (at) - Point<int> (NodeView::cardWidth / 2, 13)));
+            sync();
+            app.engine.setPosition (id, freeSpot (app.engine.getPosition (id), id));
+            sync();
+            edited();
+        }
+    }
+}
+
+void Canvas::browse (bool impulse, std::function<void (const juce::File&)> done)
+{
+    chooser = std::make_unique<juce::FileChooser> (impulse ? "Choose an impulse response" : "Choose a NAM capture",
+                                                   juce::File(), impulse ? "*.wav;*.aif;*.aiff" : "*.nam");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                          [done = std::move (done)] (const juce::FileChooser& c)
+    {
+        if (c.getResult().existsAsFile())
+            done (c.getResult());
+    });
+}

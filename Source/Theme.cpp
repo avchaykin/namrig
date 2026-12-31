@@ -1,0 +1,376 @@
+#include "Theme.h"
+
+#include <BinaryData.h>
+
+using juce::Graphics;
+using juce::Rectangle;
+using juce::String;
+
+namespace theme
+{
+    bool light = false;
+
+    static juce::Typeface::Ptr face (bool bold)
+    {
+        static const auto regular = juce::Typeface::createSystemTypefaceFor (BinaryData::GeistMonoRegular_ttf, BinaryData::GeistMonoRegular_ttfSize);
+        static const auto strong  = juce::Typeface::createSystemTypefaceFor (BinaryData::GeistMonoBold_ttf, BinaryData::GeistMonoBold_ttfSize);
+        return bold ? strong : regular;
+    }
+
+    juce::Font font (float size, bool bold)
+    {
+        return juce::Font (juce::FontOptions (face (bold)).withPointHeight (size));
+    }
+
+    float cell (float size)
+    {
+        static const auto unit = juce::GlyphArrangement::getStringWidth (font (100.0f), "0000000000") / 1000.0f;
+        return unit * size;
+    }
+
+    String utf (const char* s) { return String::fromUTF8 (s); }
+
+    void text (Graphics& g, const String& s, float x, Rectangle<int> row, float size, bool bold)
+    {
+        const auto f = font (size, bold);
+        juce::GlyphArrangement glyphs;
+        glyphs.addLineOfText (f, s, x, (float) row.getCentreY() + size * 0.355f);
+        glyphs.draw (g);
+    }
+
+    void textRight (Graphics& g, const String& s, float right, Rectangle<int> row, float size)
+    {
+        text (g, s, right - cell (size) * (float) s.length(), row, size);
+    }
+
+    String repeat (const char* glyph, int count) { return String::repeatedString (utf (glyph), juce::jmax (0, count)); }
+
+    String shorten (const String& s, int max)
+    {
+        return s.length() <= max ? s : s.substring (0, juce::jmax (0, max - 1)) + utf ("…");
+    }
+
+    void frame (Graphics& g, Rectangle<int> r, bool strong)
+    {
+        g.drawRoundedRectangle (r.toFloat().reduced (strong ? 1.0f : 0.5f), radius, strong ? 2.0f : 1.0f);
+    }
+}
+
+using namespace theme;
+
+//==============================================================================
+void ThemeLook::refresh()
+{
+    const auto clear = juce::Colours::transparentBlack;
+    setColourScheme ({ paper(), paper(), paper(), ink(), ink(), ink(), ink(), paper(), ink() });
+
+    setColour (juce::ResizableWindow::backgroundColourId, paper());
+    setColour (juce::ComboBox::textColourId, ink());
+    setColour (juce::ComboBox::backgroundColourId, paper());
+    setColour (juce::Label::textColourId, ink());
+    setColour (juce::TextEditor::backgroundColourId, paper());
+    setColour (juce::TextEditor::textColourId, ink());
+    setColour (juce::TextEditor::highlightColourId, ink());
+    setColour (juce::TextEditor::highlightedTextColourId, paper());
+    setColour (juce::CaretComponent::caretColourId, ink());
+    setColour (juce::ListBox::backgroundColourId, clear);
+    setColour (juce::ListBox::outlineColourId, clear);
+    setColour (juce::PopupMenu::backgroundColourId, paper());
+    setColour (juce::PopupMenu::textColourId, ink());
+    setColour (juce::TooltipWindow::textColourId, ink());
+    setColour (juce::TextButton::textColourOffId, ink());
+    setColour (juce::TextButton::textColourOnId, paper());
+}
+
+juce::Typeface::Ptr ThemeLook::getTypefaceForFont (const juce::Font& f)
+{
+    if (f.getTypefaceName() == juce::Font::getDefaultSansSerifFontName())
+        return font (12, f.isBold()).getTypefacePtr();
+    return LookAndFeel_V4::getTypefaceForFont (f);
+}
+
+void ThemeLook::drawButtonBackground (Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down)
+{
+    const auto r = b.getLocalBounds();
+    const bool on = b.getToggleState() != down;
+    if (on)
+    {
+        g.setColour (ink());
+        g.fillRoundedRectangle (r.toFloat().reduced (0.5f), radius);
+    }
+    if (b.getProperties()["plain"] && ! over && ! b.hasKeyboardFocus (false))
+        return;
+    if (b.getProperties()["inverted"])
+        g.setColour (paper());
+    else
+        g.setColour (b.isEnabled() ? (over || on || b.hasKeyboardFocus (false) ? ink() : dim()) : faint());
+    frame (g, r);
+}
+
+void ThemeLook::drawButtonText (Graphics& g, juce::TextButton& b, bool, bool down)
+{
+    const bool on = (b.getToggleState() != down) != (bool) b.getProperties()["inverted"];
+    g.setColour (! b.isEnabled() ? faint() : on ? paper() : ink());
+    const auto s = b.getButtonText();
+    text (g, s, ((float) b.getWidth() - cell() * (float) s.length()) / 2, b.getLocalBounds());
+}
+
+void ThemeLook::drawToggleButton (Graphics& g, juce::ToggleButton& b, bool over, bool)
+{
+    g.setColour (over || b.getToggleState() || b.hasKeyboardFocus (false) ? ink() : dim());
+    text (g, (b.getToggleState() ? "[x] " : "[ ] ") + b.getButtonText(), 0, b.getLocalBounds());
+}
+
+void ThemeLook::drawComboBox (Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box)
+{
+    const Rectangle<int> r (w, h);
+    g.setColour (box.isMouseOver (true) || box.hasKeyboardFocus (true) ? ink() : faint());
+    frame (g, r);
+    g.setColour (box.isEnabled() ? ink() : faint());
+    textRight (g, utf ("↓"), (float) w - 6, r);
+}
+
+void ThemeLook::positionComboBoxText (juce::ComboBox& box, juce::Label& label)
+{
+    label.setBounds (1, 1, box.getWidth() - 18, box.getHeight() - 2);
+    label.setFont (font());
+    label.setMinimumHorizontalScale (1.0f);
+    label.setBorderSize ({ 0, 6, 0, 0 });
+}
+
+void ThemeLook::drawMenuBarBackground (Graphics& g, int w, int h, bool, juce::MenuBarComponent&)
+{
+    g.fillAll (paper());
+    g.setColour (faint());
+    g.fillRect (0, h - 1, w, 1);
+}
+
+void ThemeLook::drawMenuBarItem (Graphics& g, int w, int h, int, const String& name, bool over, bool open, bool, juce::MenuBarComponent&)
+{
+    if (open || over)
+        g.fillAll (ink());
+    g.setColour (open || over ? paper() : ink());
+    text (g, name, ((float) w - cell() * (float) name.length()) / 2, { w, h });
+}
+
+void ThemeLook::drawPopupMenuBackground (Graphics& g, int w, int h)
+{
+    g.fillAll (paper());
+    g.setColour (ink());
+    g.drawRect (0, 0, w, h);
+}
+
+void ThemeLook::drawPopupMenuItem (Graphics& g, const Rectangle<int>& area, bool separator, bool active, bool highlighted,
+                                   bool ticked, bool subMenu, const String& s, const String& shortcut,
+                                   const juce::Drawable*, const juce::Colour*)
+{
+    if (separator)
+    {
+        g.setColour (faint());
+        g.fillRect (area.getX() + 6, area.getCentreY(), area.getWidth() - 12, 1);
+        return;
+    }
+
+    const bool inverted = highlighted && active;
+    if (inverted)
+    {
+        g.setColour (ink());
+        g.fillRect (area.reduced (1, 0));
+    }
+
+    g.setColour (inverted ? paper() : active ? ink() : faint());
+    text (g, (ticked ? "* " : "  ") + s, (float) area.getX() + 6, area);
+    if (subMenu)
+        textRight (g, utf ("→"), (float) area.getRight() - 8, area);
+    else if (shortcut.isNotEmpty())
+        textRight (g, shortcut, (float) area.getRight() - 8, area);
+}
+
+void ThemeLook::drawPopupMenuSectionHeader (Graphics& g, const Rectangle<int>& area, const String& s)
+{
+    g.setColour (dim());
+    text (g, s, (float) area.getX() + 6, area);
+}
+
+void ThemeLook::getIdealPopupMenuItemSize (const String& s, bool separator, int, int& w, int& h)
+{
+    w = separator ? 40 : juce::roundToInt (cell() * (float) (s.length() + 5)) + 14;
+    h = separator ? 9 : 22;
+}
+
+void ThemeLook::drawScrollbar (Graphics& g, juce::ScrollBar&, int x, int y, int w, int h, bool vertical,
+                               int start, int size, bool over, bool down)
+{
+    g.setColour (over || down ? ink() : faint());
+    if (vertical)
+        g.fillRoundedRectangle ((float) x + 3, (float) (y + start), (float) w - 6, (float) size, 1.5f);
+    else
+        g.fillRoundedRectangle ((float) (x + start), (float) y + 3, (float) size, (float) h - 6, 1.5f);
+}
+
+void ThemeLook::fillTextEditorBackground (Graphics& g, int, int, juce::TextEditor&) { g.fillAll (paper()); }
+
+void ThemeLook::drawTextEditorOutline (Graphics& g, int w, int h, juce::TextEditor& e)
+{
+    g.setColour (e.hasKeyboardFocus (true) ? ink() : faint());
+    frame (g, { w, h });
+}
+
+void ThemeLook::drawTooltip (Graphics& g, const String& s, int w, int h)
+{
+    g.fillAll (paper());
+    g.setColour (ink());
+    g.drawRect (0, 0, w, h);
+    const auto lines = juce::StringArray::fromLines (s);
+    for (int i = 0; i < lines.size(); ++i)
+        text (g, lines[i], 8, { 0, 5 + i * 16, w, 16 });
+}
+
+Rectangle<int> ThemeLook::getTooltipBounds (const String& s, juce::Point<int> at, Rectangle<int> parent)
+{
+    const auto lines = juce::StringArray::fromLines (s);
+    int longest = 0;
+    for (auto& l : lines)
+        longest = juce::jmax (longest, l.length());
+    const auto w = juce::roundToInt (cell() * (float) longest) + 17, h = lines.size() * 16 + 10;
+    return Rectangle<int> (at.x + 14, at.y + 16, w, h).constrainedWithin (parent);
+}
+
+juce::Slider::SliderLayout ThemeLook::getSliderLayout (juce::Slider& s)
+{
+    if (auto* p = dynamic_cast<ParamSlider*> (&s))
+        return { p->track(), {} };
+    return LookAndFeel_V4::getSliderLayout (s);
+}
+
+//==============================================================================
+ParamSlider::ParamSlider (Param& p) : Slider (LinearHorizontal, NoTextBox), param (p)
+{
+    setTitle (p.name);
+    setRange (p.min, p.max);
+    if (p.skewed)
+        setSkewFactorFromMidPoint (p.mid);
+    setDoubleClickReturnValue (true, p.def);
+    setSliderSnapsToMousePosition (false);
+    setScrollWheelEnabled (false);      // the wheel moves the canvas
+    setWantsKeyboardFocus (true);
+    setTooltip ("Drag to change, double-click to reset");
+    refresh();
+    onValueChange = [this]
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        if (dragging ? ! changed : now - lastKey > 1000)    // a held arrow key is one edit
+            if (beforeEdit)
+                beforeEdit();
+
+        param.value = (float) getValue();
+        repaint();
+        changed = true;
+
+        if (! dragging)
+        {
+            lastKey = now;
+            if (afterEdit)
+                afterEdit();
+        }
+    };
+}
+
+void ParamSlider::stoppedDragging()
+{
+    dragging = false;
+    if (changed && afterEdit)
+        afterEdit();
+}
+
+void ParamSlider::refresh()
+{
+    if (std::abs (getValue() - param.get()) > 1e-5)
+    {
+        setValue (param.get(), juce::dontSendNotification);
+        repaint();
+    }
+}
+
+Rectangle<int> ParamSlider::track() const
+{
+    return getLocalBounds().withTrimmedLeft (juce::roundToInt (cell() * labelCells))
+                           .withTrimmedRight (juce::roundToInt (cell() * valueCells));
+}
+
+void ParamSlider::paint (Graphics& g)
+{
+    const auto row = getLocalBounds();
+    const auto t = track();
+    const bool active = isMouseOverOrDragging() || hasKeyboardFocus (false);
+    const auto cells = (int) ((float) t.getWidth() / cell());
+    const auto at = juce::jlimit (0, cells - 1, juce::roundToInt (valueToProportionOfLength (getValue()) * (cells - 1)));
+
+    g.setColour (active ? ink() : dim());
+    text (g, param.name, 0, row);
+    g.setColour (ink());
+    text (g, repeat ("━", at) + utf ("●"), (float) t.getX(), row);
+    g.setColour (active ? dim() : faint());
+    text (g, repeat ("─", cells - at - 1), (float) t.getX() + cell() * (float) (at + 1), row);
+    g.setColour (ink());
+    textRight (g, param.text(), (float) getWidth(), row);
+}
+
+//==============================================================================
+void LevelMeter::setLabel (const String& s)
+{
+    if (label != s)
+    {
+        label = s;
+        repaint();
+    }
+}
+
+void LevelMeter::update (float peak)
+{
+    const auto now = juce::Decibels::gainToDecibels (peak, -100.0f);
+    db = juce::jmax (now, db - 1.6f);
+
+    if (now >= hold)
+    {
+        hold = now;
+        holdFrames = 45;
+    }
+    else if (--holdFrames < 0)
+    {
+        hold = juce::jmax (-100.0f, hold - 1.0f);
+    }
+
+    // Repaint only when the text would change.
+    const auto cells = (int) (((float) getWidth()) / cell()) - 10;
+    const auto toEighths = [cells] (float d) { return juce::roundToInt (juce::jlimit (0.0f, 1.0f, (d + 60) / 60) * (float) cells * 8); };
+    const auto e = toEighths (db), h = toEighths (hold) / 8, d = juce::roundToInt (juce::jmax (-61.0f, hold));
+
+    if (e != shownEighths || h != shownHold || d != shownDb)
+    {
+        shownEighths = e;
+        shownHold = h;
+        shownDb = d;
+        repaint();
+    }
+}
+
+void LevelMeter::paint (Graphics& g)
+{
+    static const char* parts[] = { "", "▏", "▎", "▍", "▌", "▋", "▊", "▉" };
+    const auto row = getLocalBounds();
+    const auto cells = (int) (((float) getWidth()) / cell()) - 10;
+    const auto x = cell() * 5;
+    const auto eighths = juce::jmax (0, shownEighths);
+    const auto full = eighths / 8;
+
+    g.setColour (dim());
+    text (g, label, 0, row);
+    g.setColour (faint());
+    text (g, repeat ("·", cells), x, row);
+    g.setColour (ink());
+    text (g, repeat ("█", full) + (full < cells ? utf (parts[eighths % 8]) : String()), x, row);
+    if (shownHold > full && shownHold <= cells)
+        text (g, utf ("│"), x + cell() * (float) juce::jmin (cells - 1, shownHold), row);
+    textRight (g, shownDb < -60 ? String ("-inf") : String (shownDb), (float) getWidth(), row);
+}

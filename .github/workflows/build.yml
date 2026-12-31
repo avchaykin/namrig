@@ -1,0 +1,93 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        shell: pwsh
+        run: ./build.ps1 -Test -BuildFolder build
+      - name: Draw the window
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $exe = "build/NamRig_artefacts/Release/NamRig.exe"
+          foreach ($shot in @("parallel", "settings", "board")) {
+            $p = Start-Process $exe -PassThru -ArgumentList "--data", "$pwd\shots-data-$shot", "--snapshot", "$pwd\shots\$shot.png", "--$shot"
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$shot did not finish" }
+            if (-not (Test-Path "shots/$shot.png")) { throw "$shot.png is missing" }
+          }
+      - name: Pack
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory pack | Out-Null
+          Copy-Item build/NamRig_artefacts/Release/NamRig.exe, LICENSE, THIRD-PARTY.txt pack
+          Compress-Archive pack/* NamRig-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NamRig-Windows
+          path: NamRig-Windows.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-Windows
+          path: |
+            shots
+            build/Testing/Temporary/LastTest.log
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          command -v ninja || brew install ninja
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          ninja -C build NamRig NamRigTests
+      - name: Test
+        run: ctest --test-dir build -j 3 --output-on-failure
+      - name: Pack
+        run: |
+          codesign --force --sign - build/NamRig_artefacts/Release/NamRig.app
+          mkdir -p pack/NamRig
+          cp -R build/NamRig_artefacts/Release/NamRig.app LICENSE THIRD-PARTY.txt pack/NamRig
+          ditto -c -k --keepParent pack/NamRig NamRig-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NamRig-macOS
+          path: NamRig-macOS.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-macOS
+          path: build/Testing/Temporary/LastTest.log
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: NamRig-*
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" NamRig-Windows.zip NamRig-macOS.zip --repo "$GITHUB_REPOSITORY" --title "NamRig ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

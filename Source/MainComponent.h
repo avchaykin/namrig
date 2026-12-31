@@ -1,0 +1,121 @@
+#pragma once
+
+#include "Canvas.h"
+#include "Sidebar.h"
+
+/** How things look, as chosen by the user. */
+struct ViewOptions
+{
+    bool light = false, bentCables = false;
+    Canvas::Signal signal = Canvas::Signal::waves;
+};
+
+/** All settings: audio input and output, and the view. Everything applies at once. */
+class SettingsPanel final : public juce::Component
+{
+public:
+    explicit SettingsPanel (AudioHost&);
+    void refresh (const ViewOptions&);
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void mouseDown (const juce::MouseEvent&) override { setVisible (false); }   // a click outside the box
+    bool keyPressed (const juce::KeyPress&) override;
+
+    std::function<void (const ViewOptions&)> onView;
+
+private:
+    struct Box final : juce::Component
+    {
+        void paint (juce::Graphics&) override;
+        juce::String message;
+        std::function<void (juce::Graphics&)> onPaint;
+    };
+    static constexpr int rowHeight = 32, audioTop = 78;
+    int viewTop() const { return audioTop + rowHeight * audioRows().size() + 86; }
+    juce::Array<juce::ComboBox*> audioRows() const;
+    void refreshAudio();
+    void paintBox (juce::Graphics&);
+    void apply();
+
+    AudioHost& host;
+    Box box;
+    mutable juce::ComboBox driver, input, output, rate, buffer, colours, cables, signal;
+    juce::TextButton done { "done" }, controlPanel { "driver settings" };
+};
+
+class MainComponent final : public juce::Component,
+                            public juce::DragAndDropContainer,
+                            public juce::MenuBarModel,
+                            private juce::Timer
+{
+public:
+    /** `dataFolder`: settings, plugin list and rigs. */
+    explicit MainComponent (const juce::File& dataFolder);
+    ~MainComponent() override;
+
+    void startAudio();
+    void openRig (const juce::File&);
+    void newRig (int layout);       // 0 linear, 1 parallel, 2 left/right
+    void saveSession();
+    void setLight (bool);
+    void setBentCables (bool);
+    void setSignalStyle (Canvas::Signal);
+    Engine& getEngine() { return engine; }
+    Library& getLibrary() { return library; }
+    Canvas& getCanvas() { return canvas; }
+    Sidebar& getSidebar() { return sidebar; }
+    void showSettings();
+    void say (const juce::String&);
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
+
+    juce::StringArray getMenuBarNames() override { return { "File", "Edit", "View" }; }
+    juce::PopupMenu getMenuForIndex (int, const juce::String&) override;
+    void menuItemSelected (int, int) override;
+
+private:
+    struct EditorWindow;
+    enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, remove, arrange, showAll,
+                   invert, straightCables, bentCables, waves, dashes, plain, preferences, addFolder, firstRecent = 100 };
+
+    void timerCallback() override;
+    void run (int command);
+    void openEditor (NodeID);
+    void saveRig (bool askForName, std::function<void()> then = {});
+    void whenSaved (std::function<void()>);     // asks what to do with unsaved changes first
+    void relinkMissing();
+    juce::File rigFile() const;
+    bool writeRig (const juce::File&);
+    void edited();
+    void updateBar();
+    ViewOptions viewOptions() const { return { theme::light, canvas.hasBentCables(), canvas.getSignalStyle() }; }
+    void refreshPanel();
+    void activate (const juce::String& item);
+    void showRigMenu();
+    juce::Array<juce::File> rigFiles() const;
+
+    juce::File folder;
+    ThemeLook look;
+    std::unique_ptr<juce::PropertiesFile> settings;
+    PluginCatalog catalog;
+    Engine engine { catalog };
+    Library library;
+    AudioHost host;
+    App app;
+
+    Canvas canvas;
+    Sidebar sidebar;
+    SettingsPanel panel;
+    juce::TooltipWindow tooltips { this, 500 };
+    juce::TextButton rigButton, undoButton { "undo" }, redoButton { "redo" }, muteButton { "mute" }, audioButton, settingsButton { "settings" };
+    juce::Label tempo;
+    std::map<juce::uint32, std::unique_ptr<EditorWindow>> editors;
+    std::unique_ptr<juce::FileChooser> chooser;
+
+    bool dirty = false, live = false;
+    int ticks = 0, saveIn = 0, messageTicks = 0, safeIn = 0;
+    int libraryGeneration = 0;
+    juce::String message, cpu;
+};
