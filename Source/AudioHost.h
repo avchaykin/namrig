@@ -15,8 +15,12 @@ public:
     AudioHost (Engine&, juce::PropertiesFile&);
     ~AudioHost() override;
 
+    /** Instead of the devices of this computer. Call before start(). */
+    void useDevices (std::unique_ptr<juce::AudioIODeviceType> t) { manager.addAudioDeviceType (std::move (t)); }
     void start();
     void stop();
+    /** For tests: handles a change of devices now instead of a moment later. */
+    void handleChanges() { manager.dispatchPendingMessages(); }
 
     juce::StringArray inputDevices() const;
     juce::StringArray outputDevices() const;

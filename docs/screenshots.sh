@@ -1,0 +1,21 @@
+#!/bin/bash
+# Draws the pictures of the manual with simulated audio devices.
+#   docs/screenshots.sh <NamRig program> <folder with captures>
+set -euo pipefail
+APP="$1"; CAPTURES="$2"; OUT="$(cd "$(dirname "$0")" && pwd)/images"
+TEMP="$(mktemp -d)"
+trap 'rm -rf "$TEMP"' EXIT
+shot() {
+    local name="$1"; shift
+    mkdir -p "$TEMP/$name"
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<PROPERTIES><VALUE name="folders" val="%s"/></PROPERTIES>\n' "$CAPTURES" > "$TEMP/$name/NamRig.settings"
+    "$APP" --data "$TEMP/$name" --snapshot "$OUT/$name.png" "$@"
+}
+shot one-amp   --size 1200x440 &
+shot two-amps  --size 1360x500 --parallel &
+shot left-right --size 1360x500 --stereo --bent &
+shot pedalboard --size 1360x420 --board &
+shot switches  --size 1360x500 --switch --bent &
+shot compact   --size 1200x440 --switch --small --light &
+shot settings  --size 1100x600 --settings &
+wait

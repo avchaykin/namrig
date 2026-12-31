@@ -1,3 +1,4 @@
+#include "DemoAudio.h"
 #include "MainComponent.h"
 
 class NamRigApplication final : public juce::JUCEApplication
@@ -38,6 +39,13 @@ public:
         if (const auto image = valueOf ("--snapshot"); juce::File::isAbsolutePath (image))
         {
             snapshot (data, juce::File (image), args);
+            return;
+        }
+
+        // For development: the cables at successive moments, below each other.
+        if (const auto image = valueOf ("--film"); juce::File::isAbsolutePath (image))
+        {
+            film (data, juce::File (image), args);
             return;
         }
 
@@ -130,7 +138,10 @@ private:
         juce::Process::setDockIconVisible (false);
         offscreen = std::make_unique<MainComponent> (data);
         auto& m = *offscreen;
-        m.setSize (1440, 860);
+        const auto size = juce::StringArray::fromTokens (args.contains ("--size") ? args[args.indexOf ("--size") + 1] : "1440x860", "x", {});
+        m.setSize (size[0].getIntValue(), size[1].getIntValue());
+        m.getHost().useDevices (std::make_unique<DemoAudio>());
+        m.getHost().start();
         m.newRig (args.contains ("--parallel") ? 1 : args.contains ("--stereo") ? 2 : 0);
         if (args.contains ("--switch"))
             switchRig (m.getEngine());
@@ -164,6 +175,11 @@ private:
                             p->load (e.file);
                             break;
                         }
+            for (auto& e : m.getLibrary().getEntries())
+                if (e.isImpulse)
+                    for (auto id : m.getEngine().getNodes())
+                        if (auto* p = dynamic_cast<CabProcessor*> (m.getEngine().get (id)))
+                            p->load (e.file);
             m.getCanvas().arrange();
             if (args.contains ("--switch"))
             {
@@ -184,13 +200,18 @@ private:
             auto& e = m.getEngine();
             e.muted = false;
             e.prepare (48000, 512, 2, 2);
+            m.resized();        // shows that it isn't muted
             juce::Timer::callAfterDelay (900, [&m, image]
             {
                 juce::AudioBuffer<float> in (2, 512), out (2, 512);
+                const auto start = Canvas::now() - 240 / 90.0;
                 for (int block = 0; block < 240; ++block)
                 {
                     if (block % 3 == 0)
-                        m.getCanvas().tick();
+                    {
+                        m.getCanvas().tick (start + block / 90.0);
+                        m.getCanvas().frame (start + block / 90.0);
+                    }
                     for (int i = 0; i < 512; ++i)
                         for (int c = 0; c < 2; ++c)
                             in.setSample (c, i, 0.1f * (1.0f - (float) (block % 80) / 80.0f) * (float) std::sin ((block * 512 + i) * 0.0288));
@@ -198,6 +219,7 @@ private:
                 }
                 juce::Timer::callAfterDelay (120, [&m, image]
                 {
+                    m.getCanvas().refreshNodes();
                     image.deleteFile();
                     juce::FileOutputStream stream (image);
                     juce::PNGImageFormat().writeImageToStream (m.createComponentSnapshot (m.getLocalBounds(), true, 2.0f), stream);
@@ -205,6 +227,51 @@ private:
                 });
             });
         });
+    }
+
+    void film (const juce::File& data, const juce::File& image, const juce::StringArray& args)
+    {
+        offscreen = std::make_unique<MainComponent> (data);
+        auto& m = *offscreen;
+        m.setSize (1440, 860);
+        m.newRig (0);
+        m.setBentCables (args.contains ("--bent"));
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        const auto nodes = e.getNodes();
+        e.setPosition (nodes[1], { 720, 24 });      // a long cable and one with corners
+        e.setPosition (nodes[2], { 330, 120 });
+        canvas.sync();
+        e.prepare (48000, 512, 2, 2);
+
+        constexpr int frames = 12, height = 110;
+        juce::Image strip (juce::Image::RGB, 1500, frames * height, true);
+        juce::Graphics g (strip);
+        juce::AudioBuffer<float> in (2, 1600), out (2, 1600);
+        juce::Random random (1);
+        for (int tick = 0, sample = 0; tick < 150 + frames * 2; ++tick)
+        {
+            // Plucked about twice a second, with the unevenness of a real string.
+            for (int i = 0; i < 1600; ++i, ++sample)
+            {
+                const auto t = (sample % 26000) / 48000.0;
+                const auto v = (float) (0.3 * std::exp (-t * 6) * (1 + 0.5 * std::sin (t * 70)) * std::sin (sample * 0.0144) + 0.002 * (random.nextDouble() - 0.5));
+                in.setSample (0, i, v);
+                in.setSample (1, i, v);
+            }
+            e.process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 1600);
+            canvas.tick (tick / 30.0);
+            canvas.frame (tick / 30.0);
+            if (tick >= 150 && tick % 2 == 0)
+            {
+                const auto y = (tick - 150) / 2 * height;
+                g.drawImageAt (canvas.createComponentSnapshot ({ 300, 30, 750, height / 2 - 1 }, true, 2.0f), 0, y);
+            }
+        }
+        image.deleteFile();
+        juce::FileOutputStream stream (image);
+        juce::PNGImageFormat().writeImageToStream (strip, stream);
+        quit();
     }
 
     static NodeView* findView (juce::Component& parent, juce::AudioProcessorGraph::NodeID id)
@@ -217,6 +284,78 @@ private:
                 return v;
         }
         return nullptr;
+    }
+
+    /** Unplugs an audio interface and plugs it in again. */
+    static int deviceTest (const juce::File& data)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "device: " << what << std::endl;
+        };
+        data.getChildFile ("NamRig.settings").deleteFile();     // of the last test
+        data.createDirectory();
+
+        const auto open = [&] (juce::StringArray connected, const std::function<void (MainComponent&, DemoAudio&)>& use)
+        {
+            MainComponent m (data);
+            auto type = std::make_unique<DemoAudio>();
+            auto& devices = *type;
+            devices.connected = connected;
+            m.getHost().useDevices (std::move (type));
+            m.newRig (0);
+            m.getHost().start();
+            m.getEngine().muted = false;
+            use (m, devices);
+        };
+        const auto box = [] (juce::Component& m, const juce::String& title)
+        {
+            const std::function<juce::ComboBox* (juce::Component&)> find = [&] (juce::Component& parent) -> juce::ComboBox*
+            {
+                for (auto* c : parent.getChildren())
+                {
+                    if (auto* b = dynamic_cast<juce::ComboBox*> (c); b != nullptr && b->getTitle() == title)
+                        return b;
+                    if (auto* b = find (*c))
+                        return b;
+                }
+                return nullptr;
+            };
+            return find (m);
+        };
+
+        open ({ "USB interface", "Built-in" }, [&] (MainComponent& m, DemoAudio& devices)
+        {
+            auto& host = m.getHost();
+            check (host.getSetup().outputDeviceName == "USB interface" && ! host.isLost(), "opens " + host.getSetup().outputDeviceName);
+            m.showSettings();
+            auto *in = box (m, "Input device"), *out = box (*in->getParentComponent(), "Output device");      // blocks have one, too
+            check (in->getText() == "USB interface" && box (m, "Buffer size")->getText().startsWith ("64 samples"), "settings show it: " + box (m, "Buffer size")->getText());
+
+            devices.connected = { "Built-in" };
+            devices.changed();
+            host.handleChanges();
+            check (host.isLost() && m.getEngine().muted, "unplugging mutes instead of using the built-in microphone");
+            check (out->getSelectedId() == 0 && out->getTextWhenNothingSelected() == "USB interface (not connected)", "settings say so: " + out->getTextWhenNothingSelected());
+
+            devices.connected = { "USB interface", "Built-in" };
+            devices.changed();
+            host.handleChanges();
+            check (! host.isLost() && host.getSetup().outputDeviceName == "USB interface" && out->getText() == "USB interface", "plugging it in again reconnects");
+
+            devices.connected = { "Built-in" };
+            devices.changed();
+            host.handleChanges();
+            in->setSelectedId (in->getItemId (in->getNumItems() - 1), juce::sendNotificationSync);
+            check (! host.isLost() && host.error().isEmpty() && host.getSetup().outputDeviceName == "Built-in", "the built-in device can be chosen instead");
+        });
+        open ({ "USB interface", "Built-in" }, [&] (MainComponent& m, DemoAudio&)
+        {
+            check (m.getHost().getSetup().outputDeviceName == "Built-in" && ! m.getHost().isLost(), "and is remembered: " + m.getHost().getSetup().outputDeviceName);
+        });
+        return failures;
     }
 
     /** What cables show, and the settings. */
@@ -236,6 +375,7 @@ private:
 
         juce::AudioBuffer<float> audio (2, 512), out (2, 512);
         int sample = 0;
+        double time = Canvas::now() + 100;
         const auto play = [&] (float level)     // one tick
         {
             for (int block = 0; block < 3; ++block)
@@ -245,7 +385,9 @@ private:
                         audio.setSample (c, i, level * (float) std::sin (sample * 0.0288));
                 e.process (audio.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
             }
-            canvas.tick();
+            time += 1 / 30.0;
+            canvas.tick (time);
+            canvas.frame (time);
         };
 
         for (int i = 0; i < 60; ++i)
@@ -289,12 +431,12 @@ private:
         for (int i = 0; i < 48; ++i)
             play (0.5f);
         const auto b = front();
-        check (std::abs (b - a - 48 * 3) < 20, "and travels: " + juce::String (a) + " to " + juce::String (b));
+        check (std::abs (b - a - 48 * 96 / 30.0f) < 8, "and travels: " + juce::String (a) + " to " + juce::String (b));
 
         const auto crest = [&]
         {
             float largest = 0;
-            for (float x = 0; x < 36; x += 1)
+            for (float x = 0; x < 48; x += 1)
                 largest = juce::jmax (largest, canvas.waveAt (in, x));
             return largest;
         };
@@ -311,6 +453,30 @@ private:
             jump = juce::jmax (jump, std::abs (canvas.waveAt (in, 30) - before));
         }
         check (jump < 0.35f, "weak signals move smoothly: " + juce::String (jump));
+
+        // A wave: one smooth line that moves on as a whole, also with an uneven signal.
+        juce::Random random (1);
+        float step = 0, moved = 0, thinnest = 1;
+        for (int i = 0; i < 300; ++i)
+        {
+            play ((i % 16 < 2 ? 0.5f : 0.05f) * (0.5f + 0.5f * random.nextFloat()));
+            if (i < 200)
+                continue;
+            for (float x = 0; x < 400; x += 1)
+            {
+                step = juce::jmax (step, std::abs (canvas.waveAt (in, x + 1) - canvas.waveAt (in, x)));
+                thinnest = juce::jmin (thinnest, canvas.waveAt (in, x));
+            }
+            std::vector<float> was;
+            for (float x = 20; x < 300; x += 1)
+                was.push_back (canvas.waveAt (in, x));
+            canvas.frame (time + 1 / 60.0);        // half a tick later: 1.6 pixels further
+            for (size_t k = 0; k < was.size(); ++k)
+                moved = juce::jmax (moved, std::abs (canvas.waveAt (in, 21.6f + (float) k) - was[k]));
+            canvas.frame (time);
+        }
+        check (step < 0.08f && thinnest > 0.05f, "the wave has no gaps or steps: " + juce::String (step) + ", " + juce::String (thinnest));
+        check (moved < 0.002f, "and keeps its shape while it moves: " + juce::String (moved, 5));
 
         // Painting many moving cables must stay cheap.
         for (int i = 0; i < 100; ++i)
@@ -920,7 +1086,7 @@ private:
                 m.getCanvas().showAll();
             }
         }
-        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + signalTest (m);
+        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + signalTest (m) + deviceTest (data.getChildFile ("devices"));
         std::cout << failures << " failed" << std::endl;
         setApplicationReturnValue (failures > 0 ? 1 : 0);
         quit();

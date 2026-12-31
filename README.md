@@ -1,108 +1,164 @@
 # NamRig
 
-Play guitar through [Neural Amp Modeler](https://www.neuralampmodeler.com) captures and VST3/AU plugins, on macOS and Windows.
+Play guitar through [Neural Amp Modeler](https://www.neuralampmodeler.com) (NAM) captures and VST3/AU plugins, on macOS and Windows.
 Blocks on a canvas are joined by cables: in a line, split into parallel paths, mixed again, or sent to different outputs.
 
-## Download
+![Two amplifiers side by side, mixed into one output](docs/images/two-amps.png)
 
-Get `NamRig-macOS.zip` or `NamRig-Windows.zip` from the Releases page of this repository.
+**What do you want to do?**
 
-The apps are not signed with a paid certificate, so the system warns at the first start:
+- [Install it and play the first note](#install-it-and-play-the-first-note)
+- [Play through one amplifier](#play-through-one-amplifier)
+- [Blend two amplifiers](#blend-two-amplifiers)
+- [Send amplifiers to different outputs](#send-amplifiers-to-different-outputs)
+- [Build a pedalboard](#build-a-pedalboard)
+- [Switch sounds, guitars or outputs while playing](#switch-sounds-guitars-or-outputs-while-playing)
+- [Keep a large rig clear](#keep-a-large-rig-clear)
+- [Get low latency](#get-low-latency)
+- [Look something up: blocks, cables, shortcuts](#reference) · [Solve a problem](#if-something-goes-wrong) · [Build it from source](docs/building.md)
 
-- **macOS 12 or later** (Apple Silicon and Intel): try to open NamRig, then allow it in System Settings > Privacy & Security > `Open Anyway`.
-- **Windows 10 or 11** (64 bit): choose `More info` > `Run anyway`.
+In this text, `cmd` is `ctrl` on Windows.
 
-## Build
+## Install it and play the first note
 
-### macOS
+1. **Download** `NamRig-macOS.zip` or `NamRig-Windows.zip` from the [releases](../../releases) and unpack it.
+   The apps are not signed with a paid certificate, so the system warns at the first start:
+   - macOS 12 or later (Apple Silicon and Intel): try to open it, then choose `Open Anyway` in System Settings > Privacy & Security.
+   - Windows 10 or 11 (64 bit): choose `More info` > `Run anyway`.
+2. **Allow microphone access.** The system treats every audio input as a microphone.
+3. **Choose your audio interface** as input and output in `settings` (top right), with a buffer of 64 or 128.
+4. **Add your captures:** `models` > `+ add folder`, then choose the folders that contain your `.nam` files. Subfolders are included.
+5. **Load one** with a double-click.
+6. **Press `muted`** to start playing. The first start is silent on purpose.
 
+![Settings: audio input and output, sample rate, buffer, colours and cables](docs/images/settings.png)
 
-    brew install cmake ninja
-    ./build.sh          # builds and installs ~/Applications/NamRig.app
-    ./build.sh test     # runs the tests
+## Play through one amplifier
 
-The Xcode command line tools are enough. The first build downloads JUCE 9.0.7 and NeuralAmpModelerCore 0.6.2.
-Build files go to `~/Library/Caches/NamRig`, outside iCloud Drive.
+![Input, NAM block and output in a line](docs/images/one-amp.png)
 
-### Windows
+This is what a new rig looks like: `File > New rig: one amp`.
 
-Needs Windows 10 or 11, [CMake](https://cmake.org) and the "Desktop development with C++" part of Visual Studio 2022
-(the free Build Tools are enough). Then, in PowerShell:
+- **Try captures quickly:** the arrows in the NAM block step through the folder.
+- **Choose your input:** the Input block says which channel your guitar is on.
+- **Add a cabinet:** if the capture is of an amplifier alone, double-click a `.wav` impulse response. It becomes a Cab block after the selected one.
+- **Add a plugin:** open the `plugins` tab, scan once, and double-click an effect. `Open editor` shows its window.
+- **Put something in between:** drop it on a cable, or right-click the cable.
 
-    .\build.ps1          # builds NamRig.exe
-    .\build.ps1 -Test    # also runs the tests
+## Blend two amplifiers
 
-`.github/workflows/build.yml` builds and tests both versions on GitHub; a tag such as `v1.0.0` makes a release.
+`File > New rig: two amps mixed` gives you the rig in the first picture.
 
-On Windows, choose `ASIO` as the driver in `settings` if your interface has an ASIO driver: it has the lowest latency.
-One device is then both input and output, and Output blocks can't use a second device. Without it, choose
-`Windows Audio (Low Latency Mode)`. Hosted plugins are VST3 only, and `cmd` in this text is `ctrl`. Settings and rigs are
-in `%APPDATA%\NamRig`. If there is no signal, allow microphone access for desktop apps in the Windows privacy settings.
+- **Split** copies the signal to both amplifiers. It can also separate left and right, or lows and highs.
+- **Mix** sets level and pan of each path. If the sound is thin, try `Invert phase` on one of them.
+- Parallel paths stay in time, even if one contains plugins with latency.
 
-## First start
+## Send amplifiers to different outputs
 
-1. Allow microphone access: macOS treats every audio input as a microphone.
-2. Click `settings` (top right). Choose your interface as input and output, and a small buffer (64 or 128).
-3. `models` > `+ add folder`: choose the folders that contain your `.nam` files. Subfolders are included.
-4. Double-click a capture to load it.
-5. Press `muted` to start playing. The first start is silent on purpose.
+![One amplifier on the left output, the other on the right](docs/images/left-right.png)
 
-## Signal chain
+`File > New rig: two amps, left and right` puts one amplifier on each side.
+
+- **Left or right only:** connect to the `L` or `R` port of an Output block. The port on top is stereo.
+- **More outputs of the same interface:** add another Output block and choose its channels, for example 3 and 4.
+- **A second device,** such as headphones next to the interface: choose it in the Output block. It plays about 25 ms later
+  than the main one. This isn't possible with ASIO.
+
+## Build a pedalboard
+
+![A pedalboard with a noise gate, an amplifier and a cabinet](docs/images/pedalboard.png)
+
+A **Pedalboard** (in `blocks`) holds any number of effects: captures, cabinets, the noise gate and plugins.
 
 | To do this | Do that |
 |---|---|
-| Add a block after the selected one | Double-click it in the left column |
-| Put a block into a cable | Drop it on the cable, or right-click the cable |
+| Add an effect before, between or after others | Press `+` at that place, or drop it there from the left column |
+| Change an effect | `…` in its title |
+| Move it | `←` `→` in its title, or drag the title |
+| Switch one off, or all | `●` in its title, or in the title of the board |
+| Remove it | `×` in its title |
+| Use a column instead of a row | The arrow in the title of the board |
+
+## Switch sounds, guitars or outputs while playing
+
+![An input switch with keys 1 to 4 and an output switch with keys 5 to 8](docs/images/switches.png)
+
+**Input switch** plays one of four inputs, **Output switch** sends to one of four outputs, without clicks.
+
+- **Two guitars:** connect two Input blocks to an Input switch.
+- **Two amplifiers:** put an Output switch before them and connect both to one output.
+- **Speakers or headphones:** connect an Output switch to two Output blocks.
+
+Each switch has its own keys, shown on it: `1`-`4` for the first, `5`-`8` for the second, then `A`-`D`, `E`-`H` and so on.
+A switch keeps its keys when others are removed.
+
+## Keep a large rig clear
+
+![The same rig with some blocks made small, black on white](docs/images/compact.png)
+
+- **Make a block small:** double-click its title. Only its name and ports remain.
+- **Move around:** scroll to zoom, drag the background to move. The canvas has no edges.
+- **Tidy up:** `cmd L` arranges the blocks, `cmd 0` shows everything.
+- **Change the look:** `cmd B` for straight or bent cables, `cmd I` for black on white.
+
+## Get low latency
+
+- Use **one device** for input and output, and the smallest buffer that plays without crackling. The latency is shown at the top.
+- On Windows, choose the `ASIO` driver in `settings` if your interface has one, otherwise `Windows Audio (Low Latency Mode)`.
+- Captures are made for one sample rate, nearly always 48 kHz. Other rates work, with a little extra latency.
+
+## Reference
+
+### Blocks
+
+| Block | What it does |
+|---|---|
+| Input, Output | Channels of your audio devices, with a level. Output has a limiter that protects ears and speakers |
+| NAM | Plays a `.nam` capture |
+| Cab | Loads a `.wav` impulse response, with low and high cut |
+| Noise gate | Silences hum between notes |
+| Plugin | A VST3 effect, or an Audio Unit on macOS |
+| Pedalboard | Any number of effects in one block |
+| Split, Mix | Divide the signal into two paths, and join paths |
+| Input switch, Output switch | Choose one of four paths |
+
+### Cables
+
+| To do this | Do that |
+|---|---|
 | Connect | Drag from a round port to another one |
 | Disconnect | Drag the cable off its input, or click it and press delete |
-| Try captures quickly | The arrows in the NAM block step through the folder |
-| Two amps at once | File > New rig: two amps mixed |
-| One amp left, one amp right | File > New rig: two amps, left and right |
-| Play on a second device | Add an Output block and choose its device |
-| Only the left or right channel | Connect to the `L` or `R` port of the Output block. The port on top is stereo |
-| Change quickly between inputs or outputs | Connect them to an Input switch or Output switch, then press the keys shown on it |
-| Several effects in one block | Add a Pedalboard and press its `+` buttons |
-| Make a block small | Double-click its title: only the name and the ports remain. Again to expand it |
-| Open a plugin's window | `Open editor`, also in the right-click menu of the block |
+| Add signals together | Connect several cables to one port |
 
-A cable carries a stereo pair. Its signal travels along it as waves: the louder, the thicker. `settings` (or the View menu)
-changes this to a solid line that is dashed when silent, or to plain lines. Several cables into one port are added together. Parallel paths are kept in time, even if one contains plugins with latency.
+A cable carries a stereo pair. The signal travels along it as a wave: the louder, the thicker. In `settings`, you can change this
+to a solid line that is dashed when silent, or to plain lines.
 
-**Split** copies the signal, separates left and right, or separates lows and highs.
-**Mix** has level, pan and polarity for each input.
-**Pedalboard** holds any number of effects (NAM, cab IR, gate, plugins) in a row. `+` adds one before, between or after
-the others, and so does dropping it from the left column. In the title of each effect, `…` changes it, `←` `→` move it, `●`
-switches it off and `×` removes it; dragging the title also changes the order. The `●` of the board switches off all of them, and
-the arrow beside it puts them in a row or in a column.
-**Input switch** plays one of four inputs, **Output switch** sends to one of four outputs, both without clicks. The first
-switch has the keys `1` to `4`, the next one `5` to `8`, then `A` to `D`, `E` to `H` and so on (without `M`). A switch keeps
-its keys when others are removed. Switches also work in the middle of a chain, for example to change between two amplifiers.
-**Cab IR** loads `.wav` impulse responses, for captures of an amplifier without a cabinet.
+### Shortcuts
 
-The canvas has no edges: scroll or pinch to zoom, drag the background or `shift` + scroll to move
-around, and drag a block past the border to continue there.
-
-Shortcuts: `M` mute, `1`-`4`, `5`-`8`, `A`-`D`... switches, `cmd Z` undo, `cmd L` arrange, `cmd 0` show everything, `cmd I` black on white, `cmd B` straight or bent cables, `cmd ,` settings.
-
-## Good to know
-
-- One device for input and output has the lowest latency. An additional output device plays about 25 ms later than the
-  main one, because the two clocks have to be matched continuously.
-- Captures are made for one sample rate, nearly always 48 kHz. Other rates work, with a little extra latency.
-- Plugins are scanned in separate processes, so one that crashes is skipped. Instruments are not listed.
-- If a plugin crashes NamRig at the start, the next start leaves plugins out and offers to load them one by one.
-- The rig is saved continuously and restored at the next start.
-  Files are in `~/Library/Application Support/NamRig`.
-
-## Source
-
-| | |
+| Key | |
 |---|---|
-| `Engine` | graph, routing, undo, state |
-| `Processors`, `NamProcessor`, `PluginHost` | the blocks |
-| `AudioHost`, `DeviceOut` | main device, additional output devices with drift correction |
-| `Library` | finds and describes captures |
-| `Canvas`, `NodeView`, `Sidebar`, `MainComponent`, `Theme` | user interface |
+| `M` | mute |
+| `1`-`4`, `5`-`8`, `A`-`D`, ... | switches |
+| `cmd Z`, `shift cmd Z` | undo, redo |
+| `cmd N`, `cmd O`, `cmd S` | new, open, save |
+| `cmd L`, `cmd 0` | arrange, show everything |
+| `cmd B`, `cmd I` | straight or bent cables, black on white |
+| `cmd ,` | settings |
+| scroll, `shift` + scroll | zoom, move |
+
+## If something goes wrong
+
+| Problem | Try this |
+|---|---|
+| No sound | Press `muted`. Check the devices in `settings` and the channels on the Input and Output blocks |
+| No input signal | Allow microphone access: System Settings > Privacy & Security on macOS, privacy settings (desktop apps) on Windows |
+| It says `Not connected` | Plug the interface in again, or choose another one in `settings`. NamRig mutes instead of using the built-in microphone |
+| Crackling | Choose a larger buffer, or `Lite` in the NAM block if the capture offers it |
+| A plugin is missing | Instruments are not listed. A plugin that crashes during the scan is skipped |
+| A plugin crashes NamRig | The next start leaves plugins out and offers to load them one by one |
+
+The rig is saved continuously and restored at the next start. Settings and rigs are in `~/Library/Application Support/NamRig`
+on macOS and in `%APPDATA%\NamRig` on Windows.
 
 ## Licences
 

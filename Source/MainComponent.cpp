@@ -681,7 +681,7 @@ void MainComponent::setLight (bool light)
 //==============================================================================
 void MainComponent::timerCallback()
 {
-    canvas.tick();
+    canvas.tick (Canvas::now());
     if (engine.tick())
         canvas.refreshNodes();
 

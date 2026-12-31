@@ -139,9 +139,13 @@ void Canvas::themeChanged()
     repaint();
 }
 
-void Canvas::tick()
+void Canvas::tick (double seconds)
 {
-    ++clock;
+    // Loudness is stored at a steady rate, however irregular the timer is.
+    const auto due = (juce::int64) std::floor (seconds * flowRate);
+    const auto samples = due - flowCount > 30 || due < flowCount ? 1 : (int) (due - flowCount);
+    flowCount = due;
+
     const bool visible = isShowing();
     for (auto& [uid, v] : views)
     {
@@ -154,23 +158,49 @@ void Canvas::tick()
         f.quiet = level > 0.0007f ? 0 : juce::jmin (f.quiet + 1, 1000);
         f.signal = level > 0.0015f || (f.signal && f.quiet < 30);
 
-        // Rises fast and falls slowly, from -66 dB on.
-        const auto last = f.loudness[(size_t) f.newest];
-        const auto target = juce::jlimit (0.0f, 1.0f, (juce::Decibels::gainToDecibels (level, -100.0f) + 66.0f) / 60.0f);
-        auto next = last + (target - last) * (target > last ? 0.5f : 0.08f);
-        if (target <= 0 && next < 0.004f)
-            next = 0;
-        f.newest = (f.newest + 1) % Flow::length;
-        f.loudness[(size_t) f.newest] = next;
-        f.still = next > 0 ? 0 : juce::jmin (f.still + 1, Flow::length + 1);
+        for (int i = 0; i < samples; ++i)
+            f.add (juce::jlimit (0.0f, 1.0f, (juce::Decibels::gainToDecibels (level, -100.0f) + 66.0f) / 60.0f));
 
-        const bool changed = style == Signal::waves ? f.still <= Flow::length : style == Signal::dashes && f.signal != before;
-        if (visible && changed)
+        if (visible && style == Signal::dashes && f.signal != before)
             for (auto& c : app.engine.getCables())
                 if (c.src.uid == uid && carriesSignal (c))
-                    if (const auto path = pathOf (c); style != Signal::waves || (float) (f.still - 2) * waveSpeed <= path.getLength())
-                        if (path.getBounds().expanded (waveHeight).transformedBy (transform()).intersects (getLocalBounds().toFloat()))
-                            repaintAlong (path);
+                    repaintAlong (pathOf (c));
+    }
+}
+
+/** Rises and falls over about a wavelength, so that the wave keeps its shape. */
+void Canvas::Flow::add (float target)
+{
+    follower += (target - follower) * (target > follower ? 0.3f : 0.06f);
+    if (target <= 0 && follower < 0.004f)
+        follower = 0;
+    auto next = loudness[(size_t) newest];
+    next += (follower - next) * 0.2f;
+    if (follower <= 0 && next < 0.004f)
+        next = 0;
+    newest = (newest + 1) % length;
+    loudness[(size_t) newest] = next;
+    still = next > 0 ? 0 : juce::jmin (still + 1, length + 1);
+}
+
+void Canvas::frame (double seconds)
+{
+    // 60 pictures per second, or 30 if drawing them takes long.
+    if (std::abs (seconds - waveTime) < (paintTime > 0.004 ? 0.031 : 0.0155))
+        return;
+    waveTime = seconds;
+    if (style != Signal::waves || ! isShowing())
+        return;
+
+    for (auto& c : app.engine.getCables())
+    {
+        const auto it = flows.find (c.src.uid);
+        if (it == flows.end() || it->second.still > Flow::length || ! carriesSignal (c))
+            continue;
+        const auto path = pathOf (c);       // until the last of the sound has left it
+        if ((float) (it->second.still - 5) * waveSpeed / (float) flowRate <= path.getLength()
+             && path.getBounds().expanded (waveHeight).transformedBy (transform()).intersects (getLocalBounds().toFloat()))
+            repaintAlong (path);
     }
 }
 
@@ -187,9 +217,9 @@ void Canvas::repaintAlong (const juce::Path& cable)
     }
 }
 
-float Canvas::Flow::at (float ticksAgo) const
+float Canvas::Flow::at (float samplesAgo) const
 {
-    const auto age = juce::jlimit (0.0f, (float) length - 1.001f, ticksAgo);
+    const auto age = juce::jlimit (0.0f, (float) length - 1.001f, samplesAgo);
     const auto whole = (int) age;
     const auto value = [this] (int n) { return loudness[(size_t) ((newest - n + length) % length)]; };
     return value (whole) + (value (whole + 1) - value (whole)) * (age - (float) whole);
@@ -201,17 +231,44 @@ bool Canvas::hasSignal (NodeID source) const
     return it != flows.end() && it->second.signal;
 }
 
-float Canvas::waveAt (NodeID source, float distance) const
+float Canvas::waveAt (NodeID source, float distance, float before) const
 {
     const auto it = flows.find (source.uid);
     if (it == flows.end())
         return 0;
-    const auto loudness = it->second.at (distance / waveSpeed);
+
+    // Slightly late, so that the newest loudness is always known already.
+    const auto sinceNewest = (float) (waveTime * flowRate - (double) flowCount) - 2.0f;
+    const auto loudness = it->second.at (distance / waveSpeed * (float) flowRate - sinceNewest);
     if (loudness <= 0)
         return 0;
-    const auto phase = (distance - std::fmod ((float) (clock % 12000) * waveSpeed, waveLength)) / waveLength;
-    const auto swell = 0.5f + 0.5f * std::cos (phase * juce::MathConstants<float>::twoPi);
-    return loudness * swell * swell;
+
+    const auto moved = (float) std::fmod (waveTime * waveSpeed, (double) waveLength);
+    const auto phase = (before + distance - moved) / waveLength * juce::MathConstants<float>::twoPi;
+    return loudness * (0.55f + 0.45f * std::cos (phase));     // never as thin as silence in between
+}
+
+/** The way from the start of the chain to each block, so that waves go on behind it. */
+std::map<juce::uint32, float> Canvas::waysBefore() const
+{
+    std::map<juce::uint32, float> ways;
+    const auto& cables = app.engine.getCables();
+    const std::function<float (NodeID)> way = [&] (NodeID id) -> float
+    {
+        if (const auto known = ways.find (id.uid); known != ways.end())
+            return known->second;
+        float length = 0;
+        for (auto& c : cables)
+            if (c.dst == id)
+            {
+                length = way (c.src) + pathOf (c).getLength() + (float) cardWidthOf (id);
+                break;
+            }
+        return ways[id.uid] = std::fmod (length, waveLength);
+    };
+    for (auto& c : cables)
+        way (c.src);
+    return ways;
 }
 
 std::vector<Point<float>> Canvas::pointsAlong (const juce::Path& path, float step)
@@ -234,7 +291,7 @@ std::vector<Point<float>> Canvas::pointsAlong (const juce::Path& path, float ste
 }
 
 /** The outline of a line whose thickness follows the wave. */
-juce::Path Canvas::wavePath (const juce::Path& cable, NodeID source, float thickness) const
+juce::Path Canvas::wavePath (const juce::Path& cable, NodeID source, float before, float thickness) const
 {
     constexpr float step = 3;
     const auto points = pointsAlong (cable, step);
@@ -246,7 +303,7 @@ juce::Path Canvas::wavePath (const juce::Path& cable, NodeID source, float thick
     for (size_t i = 0; i < points.size(); ++i)
     {
         const auto along = points[juce::jmin (i + 1, points.size() - 1)] - points[i == 0 ? 0 : i - 1];
-        const auto half = (thickness + waveHeight * waveAt (source, (float) i * step)) / 2;
+        const auto half = (thickness + waveHeight * waveAt (source, (float) i * step, before)) / 2;
         const auto side = Point<float> (-along.y, along.x) * (half / juce::jmax (0.001f, along.getDistanceFromOrigin()));
         i == 0 ? outline.startNewSubPath (points[i] + side) : outline.lineTo (points[i] + side);
         back.push_back (points[i] - side);
@@ -696,7 +753,7 @@ juce::Path Canvas::cablePath (Point<int> from, Point<int> to) const
     p.startNewSubPath (points.front());
     for (size_t i = 1; i < points.size(); ++i)
         p.lineTo (points[i]);
-    return p.createPathWithRoundedCorners (6.0f);
+    return p.createPathWithRoundedCorners (10.0f);
 }
 
 juce::Path Canvas::pathOf (const Cable& c) const
@@ -715,6 +772,7 @@ void Canvas::paintCables (juce::Graphics& g)
         g.strokePath (p, juce::PathStrokeType (thickness));
     };
 
+    const auto ways = style == Signal::waves ? waysBefore() : std::map<juce::uint32, float>();
     for (auto& c : app.engine.getCables())
     {
         const auto p = pathOf (c);
@@ -728,7 +786,7 @@ void Canvas::paintCables (juce::Graphics& g)
             g.setColour (theme::ink());
             const auto it = flows.find (c.src.uid);
             if (it != flows.end() && it->second.still <= Flow::length)
-                g.fillPath (wavePath (p, c.src, strong ? 3.0f : 1.4f));
+                g.fillPath (wavePath (p, c.src, ways.at (c.src.uid), strong ? 3.0f : 1.4f));
             else
                 line (p, strong ? 3.0f : 1.4f);
         }
@@ -756,6 +814,7 @@ void Canvas::paintCables (juce::Graphics& g)
 
 void Canvas::paint (juce::Graphics& g)
 {
+    paintStarted = now();
     g.fillAll (theme::paper());
 
     // A grid of dots, as wide as four snapping steps.

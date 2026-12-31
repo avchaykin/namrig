@@ -17,7 +17,9 @@ public:
     //=== Used by the main window ==============================================
     void sync();                                // after the engine changed
     void nodeRemoved (NodeID);                  // before it is deleted
-    void tick();                                // meters
+    void tick (double seconds);                 // meters, about 30 times a second
+    void frame (double seconds);                // moves the waves, as often as the screen is drawn
+    static double now() { return juce::Time::getMillisecondCounterHiRes() / 1000; }
     void refreshNodes();
     void showAll();
     void arrange();
@@ -44,8 +46,9 @@ public:
     enum class Signal { waves, dashes, plain };
     void setSignalStyle (Signal s) { style = s; repaint(); }
     Signal getSignalStyle() const { return style; }
-    /** Thickness that a wave adds to the cables of this block, this far from it (0 to 1). */
-    float waveAt (NodeID source, float distance) const;
+    /** Thickness that the wave adds to the cables of this block, this far from it (0 to 1).
+        `before`: the way from the start of the chain to this block. */
+    float waveAt (NodeID source, float distance, float before = 0) const;
     bool hasSignal (NodeID source) const;
 
     //=== Used by NodeView =====================================================
@@ -74,6 +77,7 @@ public:
     //==========================================================================
     void resized() override;
     void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override { paintTime = now() - paintStarted; }
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
@@ -119,21 +123,28 @@ private:
     App& app;
     std::map<juce::uint32, std::unique_ptr<NodeView>> views;
 
-    /** What a block sent recently: this is what travels along its cables. */
+    /** How loud a block was recently: this travels along its cables with the wave. */
     struct Flow
     {
-        static constexpr int length = 4000;     // ticks: enough for a cable of 12000 pixels
+        static constexpr int length = 4000;     // enough for a cable of 12000 pixels
         std::array<float, length> loudness {};  // 0 to 1, a ring
         int newest = 0, still = length + 1, quiet = 0;
+        float follower = 0;
         bool signal = false;
-        float at (float ticksAgo) const;
+        void add (float target);
+        float at (float samplesAgo) const;
     };
     std::map<juce::uint32, Flow> flows;         // by source block
     Signal style = Signal::waves;
-    int clock = 0;
-    static constexpr float waveSpeed = 3.0f, waveLength = 36.0f, waveHeight = 6.0f;     // pixels per tick, pixels
+
+    static constexpr float waveSpeed = 96, waveLength = 48, waveHeight = 6;     // pixels, per second
+    static constexpr double flowRate = 30;      // samples of loudness per second
+    juce::int64 flowCount = 0;                  // the time of the newest one
+    double waveTime = 0, paintStarted = 0, paintTime = 0;
+    juce::VBlankAttachment screen { this, [this] { frame (now()); } };
+    std::map<juce::uint32, float> waysBefore() const;
     static std::vector<juce::Point<float>> pointsAlong (const juce::Path&, float step);
-    juce::Path wavePath (const juce::Path&, NodeID source, float thickness) const;
+    juce::Path wavePath (const juce::Path&, NodeID source, float before, float thickness) const;
     void repaintAlong (const juce::Path& cable);
 
     NodeID selectedNode;

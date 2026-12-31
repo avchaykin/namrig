@@ -61,6 +61,7 @@ public:
     void setBentCables (bool);
     void setSignalStyle (Canvas::Signal);
     Engine& getEngine() { return engine; }
+    AudioHost& getHost() { return host; }
     Library& getLibrary() { return library; }
     Canvas& getCanvas() { return canvas; }
     Sidebar& getSidebar() { return sidebar; }
