@@ -34,7 +34,8 @@ Build files go to `%LOCALAPPDATA%\NamRig\build`.
 |---|---|
 | `Engine` | graph, routing, undo, state |
 | `Processors`, `NamProcessor`, `PluginHost` | the blocks |
-| `Looper`, `MidiInputs` | the looper, and the MIDI devices that control it |
+| `Looper`, `MidiInputs` | the looper, and the connected MIDI devices |
+| `Midi` | MIDI input and filter; what the devices send, on its way to the audio thread |
 | `Recorder`, `Player` | recordings, the list of them, MP3s; playing them |
 | `Spectrum`, `Displays` | the spectrum block; what it and the looper draw |
 | `AudioHost`, `DeviceOut` | main device, additional output devices with drift correction |

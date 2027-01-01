@@ -27,5 +27,6 @@ shot midi      --size 1560x620 --midi &
 shot recorder  --size 1360x520 --recorder &
 shot looper    --size 1360x860 --looper &
 shot spectrum  --size 1560x620 --spectrum --scheme monokai --colours 2 &
+shot ridges    --size 1560x620 --spectrum --ridges &
 shot settings  --size 1100x640 --settings &
 wait

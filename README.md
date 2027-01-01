@@ -216,9 +216,13 @@ A **Spectrum** block (in `blocks`) shows the sound that passes through it, from 
 
 - **Spectrum** is this moment. The thin line stays at the peaks for a while.
 - **Spectrogram** is the last seconds, with the newest at the top: the brighter (or darker, in light colours), the louder.
+- **Ridges** draws the spectrogram as lines, one behind the other, like the cover of Joy Division's "Unknown Pleasures":
+  the newest line is at the top, and the louder a frequency, the higher its peak. It works in all colours.
 - **Colours of the spectrogram:** choose them next to `Floor`: those of the app, magma, fire, viridis, ice, rainbow or grey.
 - **Read a frequency:** point at it. Otherwise the loudest one is shown, with the name of its note.
 - `fast` follows quick notes, `fine pitch` tells low notes apart. `Freeze` stops the picture, `Floor` sets the softest sound that is shown.
+
+![The same sound as ridges](docs/images/ridges.png)
 
 Put one before and one behind an amplifier to see what it adds.
 
