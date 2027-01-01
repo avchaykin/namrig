@@ -3617,9 +3617,11 @@ static void testMidi()
         MidiInputs::Labels labels;
         check (labels.labelFor ("Keys", "a", {}) == "Keys" && labels.labelFor ("Keys", "b", { "Keys" }) == "Keys (2)" && labels.labelFor ("Keys", "c", { "Keys", "Keys (2)" }) == "Keys (3)",
                "two of the same model have different names");
-        labels.remember ("Keys", "a", "Keys");
-        labels.remember ("Keys", "b", "Keys (2)");
+        labels.remember ("a", "Keys");
+        labels.remember ("b", "Keys (2)");
         check (labels.labelFor ("Keys", "b", {}) == "Keys (2)" && labels.labelFor ("Keys", "a", { "Keys (2)" }) == "Keys", "and keep them, whichever comes back first");
+        labels.remember ("d", "Keys-2");
+        check (labels.labelFor ("Keys", "d", {}) == "Keys-2", "also when the system changes the name");
         check (labels.labelFor ("Keys", "moved", {}) == "Keys" && labels.labelFor ("Keys", "b", { "Keys (2)" }) == "Keys", "a name that is in use is not given again");
     }
     const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
@@ -3726,9 +3728,10 @@ static void testMidi()
         }
     }
     probe->heard.clear();
-    send (keyboard, on (60), 3000);
-    send (keyboard, off (60), 2900);
-    send (keyboard, Message::controllerEvent (1, 7, 90), 2800);
+    send (keyboard, on (60));
+    send (keyboard, off (60));
+    send (keyboard, Message::controllerEvent (1, 7, 90));
+    juce::Thread::sleep (700);      // the sound is interrupted
     play();
     check (probe->count (0x90) == 0 && probe->controls[7] == 90, "keys from long ago are not played, but knobs count");
 
@@ -3773,6 +3776,11 @@ static void testMidi()
         send (keyboard, off (72), 4294967296.0);
         play();
         check (probe->down.count ({ 0, 72 }) == 0, "and released");
+        send (keyboard, on (72), 2000);
+        play();
+        check (probe->down.count ({ 0, 72 }) == 1, "also when a driver is two seconds late");
+        send (keyboard, off (72), 2000);
+        play();
     }
     source->setDevice ("Keyboard");
     play();

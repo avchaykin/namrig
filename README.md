@@ -346,7 +346,7 @@ A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides 
 | Loops sound a little late or early | Check the latency in `settings`. Some devices report a wrong one |
 | Crackling | Choose a larger buffer, or `Lite` in the NAM block if the capture offers it |
 | A plugin is missing | Scan again: new plugins are found only then. A plugin that crashes during the scan is skipped. MIDI effects are not listed |
-| An instrument is silent | Is a MIDI input connected to it? The block shows what it hears. If nothing appears there, check its device and channel. If notes appear, see whether the instrument has a sound loaded |
+| An instrument is silent | Is a MIDI input connected to it? The block shows what it hears. If nothing appears there, check its device and channel. On Windows, another program may be using the keyboard: close it. If notes appear, see whether the instrument has a sound loaded |
 | A plugin crashes NamRig at the start | The next start leaves plugins out. Press `Load plugin` on a block to try it again |
 
 The rig is saved continuously and restored at the next start. Settings and rigs are in `~/Library/Application Support/NamRig`

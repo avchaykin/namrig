@@ -20,10 +20,10 @@ void MidiStream::add (int device, const juce::MidiMessage& m)
     // "Active sensing" comes several times a second, and a synthesizer that misses one falls silent.
     if (length < 1 || length > 3 || data[0] < 0x80 || data[0] == 0xf0 || data[0] == 0xfe)
         return;
-    // Never in the future: everything else would have to wait for it. And on a computer that has been
-    // on for 50 days, JUCE's time stamps start again from 0.
+    // Never in the future: everything else would have to wait for it. And not much in the past: JUCE's time
+    // stamps start again from 0 after 50 days, and on Windows they are late by the time a device took to open.
     const auto now = juce::Time::getMillisecondCounterHiRes(), time = m.getTimeStamp() * 1000;
-    write (device, length, data, time > now - 60000 && time < now ? time : now);
+    write (device, length, data, time > now - 100 && time < now ? time : now);
 }
 
 void MidiStream::write (int device, int length, const uint8* data, double time)

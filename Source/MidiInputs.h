@@ -23,7 +23,8 @@ public:
         known = devices;        // those that didn't open are tried again: another program may have had them
         for (auto i = open.begin(); i != open.end();)
         {
-            if (! (*i)->gone && devices.contains ((*i)->info))
+            // Only the identifier counts: Windows gives the second of two equal names another one when the first goes.
+            if (! (*i)->gone && std::any_of (devices.begin(), devices.end(), [&] (auto& d) { return d.identifier == (*i)->identifier; }))
             {
                 ++i;
                 continue;
@@ -34,10 +35,10 @@ public:
         }
         for (auto& d : devices)
         {
-            if (std::any_of (open.begin(), open.end(), [&d] (auto& p) { return p->info == d; }))
+            if (std::any_of (open.begin(), open.end(), [&d] (auto& p) { return p->identifier == d.identifier; }))
                 continue;
             auto port = std::make_unique<Port>();
-            port->info = d;
+            port->identifier = d.identifier;
             port->label = labels.labelFor (d.name, d.identifier, names());
             port->number = MidiInputProcessor::stream.numberOf (port->label);
             port->input = juce::MidiInput::openDevice (d.identifier, port.get());
@@ -45,7 +46,7 @@ public:
             {
                 port->input->addDisconnectionListener (*port);
                 port->input->start();
-                labels.remember (d.name, d.identifier, port->label);
+                labels.remember (d.identifier, port->label);
                 open.push_back (std::move (port));
             }
         }
@@ -66,17 +67,17 @@ public:
     public:
         juce::String labelFor (const juce::String& name, const juce::String& identifier, const juce::StringArray& taken) const
         {
-            if (const auto old = known.find ({ name, identifier }); old != known.end() && ! taken.contains (old->second))
+            if (const auto old = known.find (identifier); old != known.end() && ! taken.contains (old->second))
                 return old->second;
             auto label = name;
             for (int i = 2; taken.contains (label); ++i)
                 label = name + " (" + juce::String (i) + ")";
             return label;
         }
-        void remember (const juce::String& name, const juce::String& identifier, const juce::String& label) { known[{ name, identifier }] = label; }
+        void remember (const juce::String& identifier, const juce::String& label) { known[identifier] = label; }
 
     private:
-        std::map<std::pair<juce::String, juce::String>, juce::String> known;
+        std::map<juce::String, juce::String> known;
     };
 
 private:
@@ -89,8 +90,7 @@ private:
         }
         void disconnected() override { gone = true; }
 
-        juce::MidiDeviceInfo info;
-        juce::String label;
+        juce::String identifier, label;
         int number = 0;
         std::atomic<bool> gone { false };
         std::unique_ptr<juce::MidiInput> input;     // the last one here: it goes first, and calls no more
