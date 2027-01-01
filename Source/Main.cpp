@@ -1881,8 +1881,12 @@ private:
                     };
                     const auto x = image.getWidth() / 3, top = summit.empty() ? 1 : summit.front();
                     const auto peak = juce::jmax (brightest (x - 1, 1, top + 14), brightest (x, 1, top + 14), brightest (x + 1, 1, top + 14));
-                    check (lines (drawn, image.getWidth() * 2 / 3).size() > 18 && peak > 0.6f,
-                           "ridges in " + e.get (id)->param ("colours")->choices[colours] + ": brightness of a peak " + juce::String (peak, 2));
+                    const auto flats = lines (drawn, image.getWidth() * 2 / 3);
+                    float line = 1;
+                    for (auto y : flats)
+                        line = juce::jmin (line, drawn.getPixelAt (image.getWidth() * 2 / 3, y).getBrightness());
+                    check (flats.size() > 18 && line > 0.5f && peak > 0.6f,
+                           "ridges in " + e.get (id)->param ("colours")->choices[colours] + ": " + juce::String ((int) flats.size()) + " lines, brightness " + juce::String (line, 2) + ", of a peak " + juce::String (peak, 2));
                 }
                 e.get (id)->param ("colours")->value = 0.0f;
             }

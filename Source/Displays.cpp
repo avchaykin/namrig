@@ -188,7 +188,7 @@ void SpectrumDisplay::drawRidges (juce::Graphics& g, Rectangle<int> area) const
     // From the back to the front. Each line hides what lies behind it. The newest one still grows while it moves.
     for (int from = 0, to = rowInRidge + 1;; from = to, to += ridgeGap)
     {
-        const auto base = (float) area.getY() + summit + (float) to;
+        const auto base = std::floor ((float) area.getY() + summit) + (float) to + 0.5f;     // in the middle of a pixel: a sharp line
         if (to > numRows || base - summit > (float) area.getBottom())
             break;
         std::fill (level.begin(), level.end(), 0.0f);
