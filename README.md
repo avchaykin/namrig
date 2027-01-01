@@ -1,5 +1,7 @@
 # NamRig
 
+**English** · [Русский](README.ru.md)
+
 Play guitar through [Neural Amp Modeler](https://www.neuralampmodeler.com) (NAM) captures and VST3/AU plugins, on macOS and Windows.
 Blocks on a canvas are joined by cables: in a line, split into parallel paths, mixed again, or sent to different outputs.
 
