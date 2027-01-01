@@ -15,6 +15,7 @@ Blocks on a canvas are joined by cables: in a line, split into parallel paths, m
 - [Switch sounds, guitars or outputs while playing](#switch-sounds-guitars-or-outputs-while-playing)
 - [Record what you play](#record-what-you-play)
 - [Play along with yourself: the looper](#play-along-with-yourself-the-looper)
+- [Play software instruments from a keyboard](#play-software-instruments-from-a-keyboard)
 - [See your sound](#see-your-sound)
 - [Keep a large rig clear](#keep-a-large-rig-clear)
 - [Get low latency](#get-low-latency)
@@ -171,7 +172,39 @@ Click it twice to remove the pedal. Press `midi` again to finish.
 With two or four channels, a few pedals are enough for all of them: `selected rec`, `selected stop` and `selected clear` work in the
 channel that is selected at that moment, and `next channel` selects the next one. These appear at the bottom after you press `midi`. The click button can have a pedal, too.
  Notes, controllers and program changes of all connected
-MIDI devices work, and the rig remembers them.
+MIDI devices work, and the rig remembers them. This is independent of MIDI input blocks.
+
+## Play software instruments from a keyboard
+
+![A MIDI input, a MIDI filter and a synthesizer, beside the guitar](docs/images/midi.png)
+
+1. Open the `plugins` tab and press `scan plugins`. VST3 and AU instruments are listed below the effects.
+   If you scanned with an older version, scan once more: it left out AU instruments.
+2. Double-click an **instrument**. It is connected to your Output block. `Open editor` shows its window.
+3. Double-click **MIDI input** (in `blocks`). It is connected to the instrument. Play.
+
+Everything that works for the sound of a guitar works behind an instrument, too: captures, effects, mixers, the looper and the recorder.
+
+- **MIDI has its own cables:** double lines between square ports. Sound runs between round ones. Each message is a pulse on the cable.
+- **Choose what you hear:** a MIDI input listens to all devices, or to the one you choose, on all channels or on one.
+  For a second keyboard, add another MIDI input.
+- **Layers:** connect one MIDI input to several instruments. Several inputs can also play the same instrument.
+- **Filter:** a **MIDI filter** lets through only what is ticked. Double-click it in `blocks`, and it goes between the input and the instrument.
+
+| Switch | What it lets through |
+|---|---|
+| Notes | Keys and pads |
+| Pedals | Sustain, sostenuto, soft and hold 2 (cc 64, 66, 67, 69) |
+| Pitch bend, Mod wheel | The two wheels. The second one includes breath (cc 1, 2) |
+| Aftertouch | Pressure on keys that are held |
+| Volume, pan | Volume, expression, foot controller, balance and pan (cc 7, 11, 4, 8, 10) |
+| Sound | Filter, envelope, vibrato, portamento and effects (cc 5, 65, 68, 70-79, 84, 91-95) |
+| Other cc | All other controllers |
+| Program | Program change and bank select (cc 0, 32) |
+| Transport | Start, stop, continue, clock and song position |
+
+Keys that are held are released when you switch something off, pull out a cable or unplug the keyboard, so no note goes on forever.
+System exclusive messages are not passed on. Of an instrument with many outputs, only the first one is heard.
 
 ## See your sound
 
@@ -250,6 +283,9 @@ Synthwave, Sunset, Neon, and the light version of Cyberpunk:
 | Noise gate | Silences hum between notes |
 | Volume | Changes the level, or mutes |
 | Plugin | A VST3 effect, or an Audio Unit on macOS |
+| Instrument | A VST3 or AU instrument, played by MIDI |
+| MIDI input | Receives from a keyboard, pads or pedals |
+| MIDI filter | Lets through notes, pedals, other controllers or transport, as you choose |
 | Pedalboard | Any number of effects in one block |
 | Node | Copies one signal to any number of cables |
 | Split, Mix | Divide the signal into two paths, and join paths |
@@ -262,7 +298,7 @@ Synthwave, Sunset, Neon, and the light version of Cyberpunk:
 
 | To do this | Do that |
 |---|---|
-| Connect | Drag from a round port to another one |
+| Connect | Drag from a port to another one: round ones are for sound, square ones for MIDI |
 | Disconnect | Drag the cable off its input, or click it and press delete |
 | Add signals together | Connect several cables to one port |
 
@@ -303,7 +339,8 @@ A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides 
 | The looper ignores a pedal | Press `midi` in the block: it says if no device is connected. Pedals must send a note, a program change, or a controller value of 64 or more |
 | Loops sound a little late or early | Check the latency in `settings`. Some devices report a wrong one |
 | Crackling | Choose a larger buffer, or `Lite` in the NAM block if the capture offers it |
-| A plugin is missing | Instruments are not listed. A plugin that crashes during the scan is skipped |
+| A plugin is missing | Scan again: new plugins are found only then. A plugin that crashes during the scan is skipped. MIDI effects are not listed |
+| An instrument is silent | Is a MIDI input connected to it? The block shows what it hears. If nothing appears there, check its device and channel. If notes appear, see whether the instrument has a sound loaded |
 | A plugin crashes NamRig at the start | The next start leaves plugins out. Press `Load plugin` on a block to try it again |
 
 The rig is saved continuously and restored at the next start. Settings and rigs are in `~/Library/Application Support/NamRig`

@@ -53,10 +53,11 @@ juce::AudioProcessor::BusesProperties RigProcessor::busesFor (int ins, int outs)
 }
 
 RigProcessor::RigProcessor (String kindToUse, String titleToUse, int inPorts, int outPorts, Bypass mode,
-                            int hiddenIns, int hiddenOuts)
+                            int hiddenIns, int hiddenOuts, bool receivesMidi, bool sendsMidi)
     : AudioProcessor (busesFor (inPorts * 2 + hiddenIns, outPorts * 2 + hiddenOuts)),
       kind (std::move (kindToUse)), title (std::move (titleToUse)),
-      numInPorts (inPorts), numOutPorts (outPorts), bypassMode (mode), outlines ((size_t) outPorts)
+      midiIn (receivesMidi), midiOut (sendsMidi), numInPorts (inPorts + (receivesMidi ? 1 : 0)), numOutPorts (outPorts + (sendsMidi ? 1 : 0)),
+      bypassMode (mode), outlines ((size_t) numOutPorts)
 {
 }
 
@@ -130,9 +131,13 @@ void RigProcessor::setLatency (int samples)
     }
 }
 
+static constexpr int pulseStep = 32;
+
 void RigProcessor::prepareToPlay (double sampleRate, int maxBlock)
 {
-    if (bypassMode == Bypass::dry)
+    pulse = 0;
+    pulseFade = (float) std::exp (-pulseStep / (0.02 * sampleRate));
+    if (bypassMode == Bypass::dry && getTotalNumOutputChannels() > 1)
     {
         dryRing.setSize (2, dryRingSize);
         dry.setSize (2, maxBlock);
@@ -186,11 +191,51 @@ static void raisePeak (std::atomic<float>& meter, float peak)
         meter.store (peak, std::memory_order_relaxed);
 }
 
-void RigProcessor::processBlock (AudioBuffer<float>& buffer, juce::MidiBuffer&)
+/** What travels along a MIDI cable, as if it were sound: a short pulse for each message. */
+void RigProcessor::showMidi (const juce::MidiBuffer& midi, int n) noexcept
+{
+    auto next = midi.begin();
+    float highest = 0;
+    for (int done = 0; done < n; done += pulseStep)
+    {
+        for (; next != midi.end() && (*next).samplePosition < done + pulseStep; ++next)
+        {
+            const auto m = *next;
+            if (m.data[0] == 0xf8)
+                continue;           // the clock ticks all the time
+            juce::uint32 packed = 0;
+            for (int i = 0; i < juce::jmin (3, m.numBytes); ++i)
+                packed |= (juce::uint32) m.data[i] << (8 * i);
+            lastMidi.store (packed, std::memory_order_relaxed);
+            const auto status = m.data[0] & 0xf0;
+            const bool pressed = status == 0x90 && m.numBytes > 2 && m.data[2] > 0;
+            if (pressed || (status != 0x80 && status != 0x90))
+                pulse = juce::jmax (pulse, pressed ? 0.2f + 0.6f * (float) m.data[2] / 127.0f : 0.2f);
+        }
+        highest = juce::jmax (highest, pulse);
+        float up[pulseStep], down[pulseStep];
+        const auto some = juce::jmin (pulseStep, n - done);
+        juce::FloatVectorOperations::fill (up, pulse, some);
+        juce::FloatVectorOperations::fill (down, -pulse, some);
+        outlines.back().add (up, down, some);
+        pulse = pulse < 0.005f ? 0.0f : pulse * pulseFade;
+    }
+    raisePeak (outPeak, highest);
+}
+
+void RigProcessor::processBlock (AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     const auto n = buffer.getNumSamples();
     if (n == 0)
         return;
+
+    if (midiIn || midiOut)
+        handleMidi (midi, n);
+    if (midiOut)                    // these blocks have no sound
+    {
+        showMidi (midi, n);
+        return;
+    }
 
     raisePeak (inPeak, peakOf (buffer, getTotalNumInputChannels()));
 

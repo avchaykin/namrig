@@ -88,6 +88,7 @@ void Sidebar::updateButtons()
         secondary.setEnabled (! scanning);
         const auto failed = app.catalog.getFailed().size();
         status = scanning ? app.catalog.scanStatus()
+                          : app.catalog.mayLackInstruments() ? String ("scan again to find instruments")
                           : failed > 0 ? String (failed) + " could not be loaded" : String();
     }
     else
@@ -143,14 +144,18 @@ void Sidebar::rebuild()
     }
     else if (tab == plugins)
     {
-        for (auto& d : app.catalog.getEffects())
+        auto found = app.catalog.getEffects();
+        for (auto& d : app.catalog.getInstruments())
+            found.push_back (d);
+        for (auto& d : found)
         {
-            const auto all = d.name + " " + d.manufacturerName + " " + d.category + " " + d.pluginFormatName;
+            const auto group = (d.isInstrument ? "instruments: " : "") + d.manufacturerName;
+            const auto all = d.name + " " + d.manufacturerName + " " + d.category + " " + d.pluginFormatName + (d.isInstrument ? " instrument synth" : "");
             bool match = true;
             for (auto& w : words)
                 match = match && all.containsIgnoreCase (w);
             if (match)
-                add (d.manufacturerName, { d.name, d.pluginFormatName == "AudioUnit" ? "au" : d.pluginFormatName.toLowerCase(),
+                add (group, { d.name, d.pluginFormatName == "AudioUnit" ? "au" : d.pluginFormatName.toLowerCase(),
                                            "plugin:" + d.createIdentifierString(), d.name + "\n" + d.category + "\n" + d.version });
         }
     }
@@ -161,6 +166,7 @@ void Sidebar::rebuild()
             { "volume", "level, mute" }, { "gate", "remove hum" }, { "node", "1 in, many out" }, { "split", "1 in, 2 out" }, { "mix2", "2 in, 1 out" }, { "mix4", "4 in, 1 out" },
             { "switchin", "1 of 4 in" }, { "switchout", "1 of 4 out" },
             { "board", "effects in a row" }, { "recorder", "saves mp3" },
+            { "midiin", "keyboard, pads" }, { "midifilter", "notes, pedals, cc" },
             { "looper1", "1 loop channel" }, { "looper2", "2 loop channels" }, { "looper", "4 loop channels" }, { "spectrum", "shows pitch" } };
         for (auto& [kind, title] : Engine::builtInKinds())
             add ("building blocks", { title, tags.at (kind), "block:" + kind, {} });
@@ -223,7 +229,7 @@ void Sidebar::paint (juce::Graphics& g)
             lines = { "no captures yet", "", "Add the folders where you", "keep your .nam files.", "Subfolders are included.",
                       "", ".wav impulse responses are", "listed too." };
         else if (tab == plugins)
-            lines = { "no plugins yet", "", "Press scan to find your", "VST3 and AU effects." };
+            lines = { "no plugins yet", "", "Press scan to find your VST3", "and AU effects and", "instruments." };
 
         auto row = list.getBounds().withHeight (17).translated (2, 6);
         for (int i = 0; i < lines.size(); ++i)

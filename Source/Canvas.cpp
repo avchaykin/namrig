@@ -167,7 +167,7 @@ void Canvas::tick (double seconds)
         if (visible && style == Signal::dashes && f.signal != before)
             for (auto& c : app.engine.getCables())
                 if (c.src.uid == uid && carriesSignal (c))
-                    repaint (pathOf (c).getBounds().expanded (3).transformedBy (transform()).getSmallestIntegerContainer().expanded (1));
+                    repaint (pathOf (c).getBounds().expanded (waveHeight + 2).transformedBy (transform()).getSmallestIntegerContainer().expanded (1));
     }
 
     if (! grown.empty())
@@ -739,8 +739,11 @@ void Canvas::toggleCollapsed (NodeID id)
 }
 
 //==============================================================================
-bool Canvas::fitsBoard (const String& what)
+bool Canvas::fitsBoard (const String& what) const
 {
+    if (what.startsWith ("plugin:"))
+        if (const auto d = app.catalog.find (what.fromFirstOccurrenceOf (":", false, false)); d != nullptr && d->isInstrument)
+            return false;
     return what.startsWith ("nam:") || what.startsWith ("ir:") || what.startsWith ("plugin:")
         || what == "block:nam" || what == "block:cab" || what == "block:gate" || what == "block:volume";
 }
@@ -797,7 +800,7 @@ void Canvas::movePedal (NodeID id, int direction)
 void Canvas::showPedalMenu (NodeID board, int slot, NodeID replace, juce::Component* target)
 {
     std::vector<String> items;
-    auto menu = effectMenu (items, true, false);
+    auto menu = effectMenu (items, Offer::forBoards);
     menu.showMenuAsync (target != nullptr ? juce::PopupMenu::Options().withTargetComponent (target) : juce::PopupMenu::Options(),
                         [safe = SafePointer<Canvas> (this), items, board, slot, replace] (int chosen)
     {
@@ -915,7 +918,7 @@ void Canvas::showNodeMenu (NodeID id)
     {
         std::vector<String> some;
         const auto first = (int) items.size();
-        auto sub = effectMenu (some, true, false);
+        auto sub = effectMenu (some, Offer::forBoards);
         // Every submenu needs its own ids: 100, 101, ...
         const std::function<void (juce::PopupMenu&)> shift = [&] (juce::PopupMenu& menu)
         {
@@ -1110,7 +1113,14 @@ void Canvas::paintCables (juce::Graphics& g)
         g.setColour (dim ? theme::idle() : theme::signal());
         g.strokePath (p, juce::PathStrokeType (thickness));
     };
-    const auto normal = theme::cable(), thick = normal + 1.6f + 0.3f * theme::extra();
+    const auto single = theme::cable(), singleThick = single + 1.6f + 0.3f * theme::extra();
+    // MIDI runs along a double line: this is the space inside of it.
+    const auto gap = juce::jmax (1.6f, single * 1.1f);
+    const auto hollow = [&] (const juce::Path& p)
+    {
+        g.setColour (theme::paper());
+        g.strokePath (p, juce::PathStrokeType (gap));
+    };
 
     const auto ways = style == Signal::circles ? waysBefore() : std::map<juce::uint32, float>();
     for (auto& c : app.engine.getCables())
@@ -1120,7 +1130,8 @@ void Canvas::paintCables (juce::Graphics& g)
             continue;
 
         const bool strong = (selected && *selected == c) || (hovered && *hovered == c);
-        const bool open = carriesSignal (c);
+        const bool open = carriesSignal (c), midi = app.engine.isMidi (c);
+        const auto normal = midi ? single * 1.7f + gap : single, thick = midi ? singleThick * 1.7f + gap : singleThick;
         if (style == Signal::waves && open)
         {
             g.setColour (theme::signal());
@@ -1128,10 +1139,15 @@ void Canvas::paintCables (juce::Graphics& g)
                 g.fillPath (wavePath (p, *wave, strong ? thick : normal));
             else
                 line (p, strong ? thick : normal);
+            if (midi)
+                hollow (p);
         }
         else if (style == Signal::circles && open)
         {
             line (p, strong ? thick : normal);
+            if (midi)
+                hollow (p);
+            g.setColour (theme::signal());
             constexpr float step = 3;
             const auto points = pointsAlong (p, step);
             if (points.size() < 2)
@@ -1146,14 +1162,18 @@ void Canvas::paintCables (juce::Graphics& g)
         else if (strong || style != Signal::dashes || (open && hasSignal (c.src)))
         {
             line (p, strong ? thick : normal, ! open && ! strong);
+            if (midi)
+                hollow (p);
         }
         else    // silence, like "- - -"
         {
             juce::Path dashed;
             const float pattern[] = { 5.0f, 4.0f };
-            juce::PathStrokeType (theme::cable() * 0.75f).createDashedStroke (dashed, p, pattern, 2);
+            juce::PathStrokeType (midi ? normal : single * 0.75f).createDashedStroke (dashed, p, pattern, 2);
             g.setColour (theme::idle());
             g.fillPath (dashed);
+            if (midi)
+                hollow (p);
         }
     }
 
@@ -1161,7 +1181,11 @@ void Canvas::paintCables (juce::Graphics& g)
         if (const auto* v = view (pending->node))
         {
             const auto port = v->portPosition (pending->fromInput, pending->port);
-            line (pending->fromInput ? cablePath (pending->at, port) : cablePath (port, pending->at), normal);
+            const auto p = pending->fromInput ? cablePath (pending->at, port) : cablePath (port, pending->at);
+            const bool midi = app.engine.get (pending->node)->isMidi (pending->fromInput, pending->port);
+            line (p, midi ? single * 1.7f + gap : single);
+            if (midi)
+                hollow (p);
         }
 }
 
@@ -1276,9 +1300,18 @@ void Canvas::finishCable (Point<int> at)
 
         // Dropping anywhere on a block with a single matching port is good enough,
         // and on an output it means stereo.
-        if (port < 0 && v->card().contains (local) && q != nullptr && v->id != p.node
-             && ((p.fromInput ? q->numOutPorts : q->numInPorts) == 1 || (! p.fromInput && q->kind == "output")))
-            port = 0;
+        const bool midi = app.engine.get (p.node)->isMidi (p.fromInput, p.port);
+        if (port < 0 && v->card().contains (local) && q != nullptr && v->id != p.node)
+        {
+            int matching = 0;
+            for (int i = 0; i < (p.fromInput ? q->numOutPorts : q->numInPorts); ++i)
+                if (q->isMidi (! p.fromInput, i) == midi && matching++ == 0)
+                    port = i;
+            if (matching > 1 && (p.fromInput || q->kind != "output"))
+                port = -1;
+            else if (matching == 0 && (p.fromInput ? q->numOutPorts : q->numInPorts) > 0)
+                port = 0;       // says why not
+        }
         if (port < 0)
             continue;
 
@@ -1293,7 +1326,8 @@ void Canvas::finishCable (Point<int> at)
         }
         else if (v->id != p.node)
         {
-            app.say ("Can't connect these: it would create a loop, or they are connected already");
+            app.say (q->isMidi (! p.fromInput, port) != midi ? "Square ports are for MIDI, round ones for sound: these two don't fit together"
+                                                             : "Can't connect these: it would create a loop, or they are connected already");
         }
         break;
     }
@@ -1401,8 +1435,9 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
         if (cable)
         {
             const auto from = engine.getPosition (cable->src).x, to = engine.getPosition (cable->dst).x;
+            const bool fits = engine.canInsert (*cable, id);
             engine.insertInto (*cable, id);
-            if (const auto* p = engine.get (id); p != nullptr && p->numInPorts > 0 && p->numOutPorts > 0 && from < to)
+            if (fits && from < to)
             {
                 auto spot = engine.getPosition (id);
                 spot.x = juce::jmax (spot.x, from + cardWidthOf (cable->src) + 48);
@@ -1418,30 +1453,52 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
         return;
     }
 
+    const auto middle = toSurface (getLocalBounds().getCentre()) - Point<int> (NodeView::cardWidth / 2, 90);
+    auto made = make (what);
+    if (made == nullptr)
+        return;
+    if (made->midiIn || made->midiOut)
+    {
+        select (addMidiBlock (std::move (made), middle));
+        edited();
+        return;
+    }
+
     // Find where the chain should continue.
     std::optional<Cable> into;
     NodeID after = engine.boardOf (selectedNode) != NodeID() ? engine.boardOf (selectedNode) : selectedNode;
     const auto* anchor = engine.get (after);
+    if (anchor != nullptr && anchor->midiOut)       // there is no sound behind it
+    {
+        anchor = nullptr;
+        after = NodeID();
+    }
 
-    if (selected)
+    if (selected && ! engine.isMidi (*selected))
     {
         into = selected;
         after = selected->src;
     }
     else if (anchor == nullptr || anchor->numOutPorts == 0)
     {
-        // Nothing useful selected: use the cable that leads to the output.
+        // Nothing useful selected: use the cable that leads to the output, rather from the guitar than from an instrument.
+        const auto nodes = engine.getNodes();
+        const auto fromGuitar = [&] (const Cable& c)
+        {
+            return std::any_of (nodes.begin(), nodes.end(), [&] (auto n) { return engine.get (n)->kind == "input" && engine.leadsTo (n, c.src); });
+        };
+        bool found = false;
         for (auto& c : engine.getCables())
-            if (const auto* d = engine.get (c.dst); d->kind == "output" && (anchor == nullptr || c.dst == after))
+            if (const auto* d = engine.get (c.dst); ! found && d->kind == "output" && (anchor == nullptr || c.dst == after))
             {
-                into = c;
-                break;
+                found = fromGuitar (c);
+                if (found || ! into)
+                    into = c;
             }
         after = into ? into->src : NodeID();
     }
 
-    const auto middle = toSurface (getLocalBounds().getCentre()) - Point<int> (NodeView::cardWidth / 2, 90);
-    const auto id = create (what, {});
+    const auto id = engine.add (std::move (made), {});
     const auto* p = engine.get (id);
     if (p == nullptr)
         return;
@@ -1498,10 +1555,159 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
     edited();
 }
 
-/** The ids of the menu are positions in `items`, counted from 1. */
-juce::PopupMenu Canvas::effectMenu (std::vector<String>& items, bool pedalsOnly, bool withDevices) const
+/** Connects it with what is selected, or else with what is there and waits for it: a MIDI input
+    with an instrument, a filter between the two, and an instrument also with the output. */
+NodeID Canvas::addMidiBlock (std::unique_ptr<RigProcessor> made, Point<int> middle)
 {
-    juce::PopupMenu menu, plugins, vendor;
+    auto& engine = app.engine;
+    const Engine::Batch batch (engine);
+
+    const auto sends = [&] (NodeID n) { const auto* p = engine.get (n); return p != nullptr && p->midiOut; };
+    const auto receives = [&] (NodeID n) { const auto* p = engine.get (n); return p != nullptr && p->midiIn; };
+    const auto lastIn = [&] (NodeID n) { return engine.get (n)->numInPorts - 1; };
+    const auto lastOut = [&] (NodeID n) { return engine.get (n)->numOutPorts - 1; };
+    const auto feeding = [&] (NodeID n) -> std::optional<Cable>
+    {
+        for (auto& c : engine.getCables())
+            if (c.dst == n && engine.isMidi (c))
+                return c;
+        return {};
+    };
+    const auto hasFollower = [&] (NodeID n)
+    {
+        return std::any_of (engine.getCables().begin(), engine.getCables().end(), [&] (auto& c) { return c.src == n; });
+    };
+
+    std::vector<Cable> split;           // the new block goes into these
+    NodeID source, target;
+    if (made->midiIn && made->midiOut)
+    {
+        if (selected && engine.isMidi (*selected))
+            split = { *selected };
+        else if (sends (selectedNode))
+        {
+            source = selectedNode;
+            for (auto& c : engine.getCables())
+                if (c.src == source)
+                    split.push_back (c);
+        }
+        else if (receives (selectedNode))
+        {
+            if (const auto c = feeding (selectedNode))
+                split = { *c };
+            else
+                target = selectedNode;
+        }
+        else
+            for (auto& c : engine.getCables())
+                if (split.empty() && engine.isMidi (c))
+                    split = { c };
+    }
+    const auto nodes = engine.getNodes();
+    if (made->midiIn && split.empty() && source == NodeID() && target == NodeID())
+    {
+        if (sends (selectedNode))
+            source = selectedNode;
+        for (auto& c : engine.getCables())              // a filter behind it may be waiting for just this
+            if (source != NodeID() && c.src == source && sends (c.dst) && ! hasFollower (c.dst))
+            {
+                source = c.dst;
+                break;
+            }
+        for (const bool used : { false, true })         // rather one that plays nothing yet
+            for (auto n : nodes)
+                if (source == NodeID() && sends (n) && hasFollower (n) == used)
+                    source = n;
+    }
+    if (made->midiOut && split.empty() && source == NodeID() && target == NodeID())
+    {
+        if (receives (selectedNode))
+        {
+            // A filter before it may be waiting. If nothing is, a second keyboard plays the same instrument.
+            auto first = selectedNode;
+            for (auto c = feeding (first); c && receives (c->src); c = feeding (first))
+                first = c->src;
+            if (! feeding (first))
+                target = first;
+            else if (! made->midiIn)
+                target = selectedNode;
+        }
+        for (auto n : nodes)
+            if (target == NodeID() && receives (n) && ! feeding (n))
+                target = n;
+    }
+
+    if (made->midiIn && made->midiOut && split.empty())      // a filter also goes between two that are not connected yet
+        for (auto n : nodes)
+        {
+            if (source == NodeID() && target != NodeID() && sends (n) && ! receives (n) && ! hasFollower (n))
+                source = n;
+            else if (target == NodeID() && source != NodeID() && receives (n) && ! sends (n) && ! feeding (n))
+                target = n;
+        }
+
+    const bool sounds = ! made->midiOut;
+    const auto id = engine.add (std::move (made), {});
+    sync();
+    const auto height = [this] (NodeID n) { return view (n)->getHeight(); };
+    const auto place = [&] (NodeID beside, bool behind)
+    {
+        const auto x = behind ? cardWidthOf (beside) + 48 : -cardWidthOf (id) - 48;
+        return snapped (engine.getPosition (beside) + Point<int> (x, (height (beside) - height (id)) / 2), height (id));
+    };
+    auto spot = snapped (middle, height (id));
+    if (! split.empty())
+    {
+        source = split.front().src;
+        spot = place (source, true);
+        int nearest = Engine::farthest;
+        for (auto& c : split)
+            nearest = juce::jmin (nearest, engine.getPosition (c.dst).x);
+        if (const auto shift = spot.x + cardWidthOf (id) + 48 - nearest; shift > 0)
+            moveBehind (split, shift);
+        for (auto& c : split)
+            engine.disconnect (c);
+        engine.connect ({ source, lastOut (source), id, lastIn (id) });
+        for (auto& c : split)
+            engine.connect ({ id, lastOut (id), c.dst, c.dstPort });
+    }
+    else if (source != NodeID())
+    {
+        spot = place (source, true);
+        engine.connect ({ source, lastOut (source), id, lastIn (id) });
+        if (target != NodeID())
+        {
+            const Cable next { id, lastOut (id), target, lastIn (target) };
+            const auto x = engine.getPosition (target).x;
+            if (const auto shift = spot.x + cardWidthOf (id) + 48 - x; shift > 0 && x > engine.getPosition (source).x)
+                moveBehind ({ next }, shift);
+            engine.connect (next);
+        }
+    }
+    else if (target != NodeID())
+    {
+        spot = place (target, false);
+        engine.connect ({ id, lastOut (id), target, lastIn (target) });
+    }
+
+    if (sounds)         // together with what is played there already
+        for (auto n : nodes)
+            if (engine.get (n)->kind == "output")
+            {
+                engine.connect ({ id, 0, n, 0 });
+                break;
+            }
+    engine.setPosition (id, spot);
+    sync();
+    engine.setPosition (id, freeSpot (spot, id));
+    sync();
+    return id;
+}
+
+/** The ids of the menu are positions in `items`, counted from 1. */
+juce::PopupMenu Canvas::effectMenu (std::vector<String>& items, Offer offer) const
+{
+    juce::PopupMenu menu;
     const auto add = [&items] (juce::PopupMenu& m, const String& name, const String& what)
     {
         items.push_back (what);
@@ -1509,33 +1715,45 @@ juce::PopupMenu Canvas::effectMenu (std::vector<String>& items, bool pedalsOnly,
     };
 
     for (auto& [kind, title] : Engine::builtInKinds())
-        if (pedalsOnly ? fitsBoard ("block:" + kind) : withDevices || (kind != "input" && kind != "output"))
-            add (menu, title, "block:" + kind);
-
-    String maker;
-    for (auto& d : app.catalog.getEffects())
     {
-        if (d.manufacturerName != maker && vendor.getNumItems() > 0)
-        {
-            plugins.addSubMenu (maker, vendor);
-            vendor.clear();
-        }
-        maker = d.manufacturerName;
-        add (vendor, d.name + (d.pluginFormatName == "AudioUnit" ? " (AU)" : " (" + d.pluginFormatName + ")"),
-             "plugin:" + d.createIdentifierString());
+        const bool midi = kind == "midiin" || kind == "midifilter";
+        if (offer == Offer::everything || (offer == Offer::forBoards && fitsBoard ("block:" + kind)) || (offer == Offer::forMidiCables && kind == "midifilter")
+             || (offer == Offer::forCables && ! midi && kind != "input" && kind != "output"))
+            add (menu, title, "block:" + kind);
     }
-    if (vendor.getNumItems() > 0)
-        plugins.addSubMenu (maker, vendor);
+    if (offer == Offer::forMidiCables)
+        return menu;
 
+    const auto addPlugins = [&] (const char* name, const std::vector<juce::PluginDescription>& list)
+    {
+        juce::PopupMenu plugins, vendor;
+        String maker;
+        for (auto& d : list)
+        {
+            if (d.manufacturerName != maker && vendor.getNumItems() > 0)
+            {
+                plugins.addSubMenu (maker, vendor);
+                vendor.clear();
+            }
+            maker = d.manufacturerName;
+            add (vendor, d.name + (d.pluginFormatName == "AudioUnit" ? " (AU)" : " (" + d.pluginFormatName + ")"),
+                 "plugin:" + d.createIdentifierString());
+        }
+        if (vendor.getNumItems() > 0)
+            plugins.addSubMenu (maker, vendor);
+        menu.addSubMenu (plugins.getNumItems() > 0 ? String (name) : name + String (" (scan them on the left first)"), plugins, plugins.getNumItems() > 0);
+    };
     menu.addSeparator();
-    menu.addSubMenu (plugins.getNumItems() > 0 ? "Plugins" : "Plugins (scan them on the left first)", plugins, plugins.getNumItems() > 0);
+    addPlugins ("Plugins", app.catalog.getEffects());
+    if (offer == Offer::everything)
+        addPlugins ("Instruments", app.catalog.getInstruments());
     return menu;
 }
 
 void Canvas::showAddMenu (Point<int> at, std::optional<Cable> into)
 {
     std::vector<String> items;
-    auto menu = effectMenu (items, false, ! into);
+    auto menu = effectMenu (items, ! into ? Offer::everything : app.engine.isMidi (*into) ? Offer::forMidiCables : Offer::forCables);
     if (into)
     {
         menu.addSeparator();

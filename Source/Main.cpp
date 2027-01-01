@@ -174,6 +174,27 @@ private:
             e.connect (c);
     }
 
+    /** A keyboard plays a synthesizer, beside the guitar. */
+    static void midiRig (MainComponent& m)
+    {
+        juce::OwnedArray<juce::PluginDescription> found;
+        PluginCatalog::scanHere ("AudioUnit", "AudioUnit:Synths/aumu,dls ,appl", found);
+        auto& canvas = m.getCanvas();
+        canvas.select ({});
+        canvas.addItem ("block:midiin");
+        canvas.addItem ("block:midifilter");
+        const auto filter = m.getEngine().get (canvas.getSelectedNode());
+        filter->param ("other")->value = filter->param ("program")->value = filter->param ("transport")->value = 0.0f;
+        if (! found.isEmpty())
+        {
+            m.getCatalog().add (*found[0]);
+            canvas.addItem ("plugin:" + found[0]->createIdentifierString());
+        }
+        canvas.arrange();
+        canvas.select ({});
+        canvas.showAll();
+    }
+
     void snapshot (const juce::File& data, const juce::File& image, const juce::StringArray& args)
     {
         hideDockIcon();
@@ -195,6 +216,8 @@ private:
                 m.getCanvas().select (nodes[1]);
                 m.getCanvas().addItem ("block:" + kind);
             }
+        if (args.contains ("--midi"))
+            midiRig (m);
         if (args.contains ("--volume"))
         {
             m.getCanvas().addItem ("block:volume");
@@ -308,8 +331,16 @@ private:
                     m.getCanvas().showAll();
                 }
                 for (auto id : m.getEngine().getNodes())
-                    if (auto* p = m.getEngine().get (id); p->kind == "spectrum" && args.contains ("--colours"))
-                        p->param ("colours")->value = args[args.indexOf ("--colours") + 1].getFloatValue();
+                    if (auto* p = m.getEngine().get (id); p->kind == "spectrum")
+                    {
+                        if (args.contains ("--colours"))
+                            p->param ("colours")->value = args[args.indexOf ("--colours") + 1].getFloatValue();
+                        if (args.contains ("--ridges"))
+                        {
+                            p->param ("ridges")->value = 1.0f;
+                            p->param ("view")->value = 2.0f;
+                        }
+                    }
                 // A channel with three tracks, two with one, and one that is being recorded.
                 static constexpr std::pair<int, int> presses[] = { { 40, 0 }, { 228, 0 }, { 275, 0 }, { 369, 0 }, { 463, 0 }, { 557, 0 }, { 227, 1 }, { 603, 1 }, { 604, 2 }, { 698, 2 }, { 603, 3 } };
                 const bool melody = looper != nullptr || args.contains ("--spectrum");
@@ -344,6 +375,14 @@ private:
                             for (int c = 0; c < 2; ++c)
                                 in.setSample (c, i, (float) (0.25 * v * std::exp (-t / 7000.0)));
                         }
+                    if (args.contains ("--midi") && block % 12 == 0)
+                    {
+                        static constexpr int keys[] = { 48, 60, 64, 67, 72, 67, 64, 60 };
+                        auto& stream = MidiInputProcessor::stream;
+                        const auto key = [&] (int n) { return keys[n / 12 % 8]; };
+                        stream.add (stream.numberOf ("Keyboard"), juce::MidiMessage::noteOff (1, key (block + 84)));
+                        stream.add (stream.numberOf ("Keyboard"), juce::MidiMessage::noteOn (1, key (block), (juce::uint8) (60 + block % 7 * 10)));
+                    }
                     m.getEngine().process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
                 }
                 juce::Timer::callAfterDelay (120, [&m, image, args]
@@ -1305,6 +1344,14 @@ private:
         return nullptr;
     }
 
+    static juce::Button* buttonWith (NodeView& v, const juce::String& text)
+    {
+        for (auto* c : v.getChildren())
+            if (auto* b = dynamic_cast<juce::Button*> (c); b != nullptr && b->getButtonText() == text)
+                return b;
+        return nullptr;
+    }
+
     static juce::ComboBox* boxIn (NodeView& v, const juce::String& title)
     {
         for (auto* c : v.getChildren())
@@ -1434,6 +1481,253 @@ private:
     }
 
     /** The looper, the spectrum and the list of recordings, with their controls. */
+    /** Blocks for MIDI, and instruments. */
+    static int midiTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "midi: " << what << std::endl;
+        };
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+
+        juce::PluginDescription d;      // not installed, but it has its place
+        d.name = "Test Synth";
+        d.manufacturerName = "Tests";
+        d.pluginFormatName = "VST3";
+        d.fileOrIdentifier = "/nowhere/Test Synth.vst3";
+        d.isInstrument = true;
+        d.numOutputChannels = 2;
+        m.getCatalog().add (d);
+        const auto synth = "plugin:" + d.createIdentifierString();
+        const auto kindOf = [&] (NodeID id) { return e.get (id) != nullptr ? e.get (id)->kind : juce::String ("none"); };
+        const auto wired = [&]          // every cable, as "midiin>instrument"
+        {
+            juce::StringArray all;
+            for (auto& c : e.getCables())
+                all.add (kindOf (c.src) + ">" + kindOf (c.dst));
+            all.sort (false);
+            return all.joinIntoString (" ");
+        };
+        const auto apart = [&]
+        {
+            const auto nodes = e.getNodes();
+            for (auto a : nodes)
+                for (auto b : nodes)
+                    if (a != b && findView (m, a)->getBounds().reduced (NodeView::overhang, 0).intersects (findView (m, b)->getBounds().reduced (NodeView::overhang, 0)))
+                        return false;
+            return true;
+        };
+        const auto fresh = [&] { m.newRig (0); canvas.arrange(); canvas.select ({}); };
+
+        // Whatever comes first, they find each other, and the guitar stays as it is.
+        const juce::String input = "block:midiin", filter = "block:midifilter";
+        for (auto& order : { std::vector { input, filter, synth }, { synth, input, filter }, { input, synth, filter }, { filter, synth, input }, { synth, filter, input }, { filter, input, synth } })
+            for (const bool selected : { true, false })
+            {
+                fresh();
+                for (auto& what : order)
+                {
+                    if (! selected)
+                        canvas.select ({});
+                    canvas.addItem (what);
+                }
+                juce::String names;
+                for (auto& what : order)
+                    names << what.fromFirstOccurrenceOf (":", false, false).substring (0, 8) << " ";
+                check (wired() == "input>nam instrument>output midifilter>instrument midiin>midifilter nam>output" && apart(), names + (selected ? "one after another: " : "unselected: ") + wired());
+            }
+
+        fresh();
+        canvas.addItem (input);
+        const auto keys = canvas.getSelectedNode();
+        canvas.addItem ("block:gate");
+        check (wired() == "gate>output input>nam nam>gate", "an effect doesn't follow a MIDI input: " + wired());
+        canvas.select (keys);
+        canvas.addItem (synth);
+        const auto instrument = canvas.getSelectedNode();
+        canvas.addItem ("block:volume");
+        check (wired() == "gate>output input>nam instrument>volume midiin>instrument nam>gate volume>output", "but an instrument: " + wired());
+        canvas.select (instrument);
+        canvas.addItem (synth);
+        check (wired().contains ("midiin>instrument midiin>instrument"), "one input plays two instruments");
+
+        // With an instrument beside it, effects still go to the guitar.
+        fresh();
+        canvas.addItem (synth);
+        const auto first = canvas.getSelectedNode();
+        for (const char* effect : { "block:gate", "block:volume" })
+        {
+            canvas.select ({});
+            canvas.addItem (effect);
+        }
+        check (wired() == "gate>volume input>nam instrument>output nam>gate volume>output", "effects go to the guitar, not to the instrument: " + wired());
+        // A second keyboard for the same instrument.
+        canvas.select (first);
+        canvas.addItem (input);
+        canvas.select (first);
+        canvas.addItem (input);
+        check (wired().contains ("midiin>instrument midiin>instrument"), "two keyboards play one instrument: " + wired());
+        // Dropped somewhere, they are not connected. A filter connects them.
+        for (const int which : { 0, 1, 2 })
+        {
+            fresh();
+            canvas.addItem (input, juce::Point<int> (100, 700));
+            const auto loose = canvas.getSelectedNode();
+            canvas.addItem (synth, juce::Point<int> (500, 700));
+            check (wired() == "input>nam nam>output", "dropped: not connected");
+            canvas.select (which == 0 ? loose : which == 1 ? canvas.getSelectedNode() : NodeID());
+            canvas.addItem (filter);
+            check (wired() == "input>nam midifilter>instrument midiin>midifilter nam>output" && apart(), "a filter goes between them: " + wired());
+        }
+
+        // On a board, there is only sound.
+        fresh();
+        canvas.addItem ("block:board");
+        const auto board = canvas.getSelectedNode();
+        for (auto& what : { input, filter, synth })
+        {
+            canvas.select (board);
+            canvas.addItem (what);
+            check (e.getPedals (board).empty() && ! canvas.addPedal (board, 0, what), "not on a pedalboard: " + what.substring (0, 16));
+        }
+        canvas.copySelection();
+        canvas.select (board);
+        canvas.paste();
+        check (e.getPedals (board).empty() && kindOf (canvas.getSelectedNode()) == "instrument", "nor when it is pasted");
+
+        // Cables by hand. Dropped anywhere on a block, they find the port that fits.
+        fresh();
+        const auto in = e.add ("midiin", { 0, 600 }), pass = e.add ("midifilter", { 400, 600 }), gate = e.add ("gate", { 800, 600 });
+        canvas.sync();
+        const auto drag = [&] (NodeID from, bool isInput, NodeID to)
+        {
+            canvas.startCable (from, isInput, 0);
+            const auto at = findView (m, to)->getBounds().getCentre();
+            canvas.moveCable (at);
+            m.createComponentSnapshot (m.getLocalBounds());
+            canvas.finishCable (at);
+        };
+        const auto before = e.getCables().size();
+        drag (in, false, gate);
+        check (e.getCables().size() == before && m.getHelp().text().contains ("Square ports"), "MIDI doesn't go into an effect: " + m.getHelp().text());
+        drag (gate, false, pass);
+        check (e.getCables().size() == before, "nor sound into a filter");
+        drag (pass, true, in);
+        check (e.getCables().size() == before + 1 && e.isMidi (e.getCables().back()), "backwards from the filter to the input");
+        canvas.sync();
+
+        // Dropped on a cable: only what fits goes into it.
+        const auto middleOf = [&] (const Cable& c)
+        {
+            return (findView (m, c.src)->portPosition (false, c.srcPort) + findView (m, c.dst)->portPosition (true, c.dstPort)) / 2;
+        };
+        const auto midi = e.getCables().back();
+        canvas.addItem ("block:gate", middleOf (midi));
+        check (std::find (e.getCables().begin(), e.getCables().end(), midi) != e.getCables().end(), "a gate leaves the MIDI cable alone");
+        e.undo();
+        canvas.sync();
+        canvas.addItem (filter, middleOf (midi));
+        check (e.getCables().size() == before + 2 && wired().contains ("midifilter>midifilter midiin>midifilter"), "a filter goes into it: " + wired());
+
+        // The blocks themselves.
+        fresh();
+        canvas.addItem (input);
+        canvas.addItem (filter);
+        canvas.addItem (synth);
+        canvas.refreshNodes();
+        NodeID ids[3];
+        for (auto id : e.getNodes())
+            for (int i = 0; i < 3; ++i)
+                if (kindOf (id) == (i == 0 ? "midiin" : i == 1 ? "midifilter" : "instrument"))
+                    ids[i] = id;
+        auto& stream = MidiInputProcessor::stream;
+        auto* source = dynamic_cast<MidiInputProcessor*> (e.get (ids[0]));
+        auto* devices = boxIn (*findView (m, ids[0]), "MIDI device");
+        check (devices != nullptr && devices->getText() == "all devices", "the input hears all devices");
+        source->setDevice ("Gone keyboard");
+        canvas.refreshNodes();
+        check (devices->getText() == "Gone keyboard", "a device that isn't connected stays chosen");
+        source->setDevice ("Other keyboard");
+        canvas.refreshNodes();
+        check (devices->getNumItems() == 2 && devices->getText() == "Other keyboard", "the list follows");
+        source->setDevice ("Gone keyboard");
+        canvas.refreshNodes();
+        devices->setSelectedId (1, juce::sendNotificationSync);
+        check (source->getDevice().isEmpty() && e.canUndo(), "choosing another one");
+        e.undo();
+        canvas.refreshNodes();
+        check (source->getDevice() == "Gone keyboard" && devices->getText() == "Gone keyboard", "and undoing it");
+        auto* channel = boxIn (*findView (m, ids[0]), "Channel");
+        channel->setSelectedItemIndex (10, juce::sendNotificationSync);
+        check (source->param ("channel")->get() == 10.0f && channel->getText() == "10", "the channel");
+        for (auto& group : MidiFilterProcessor::groups)
+        {
+            bool found = false;
+            for (auto* c : findView (m, ids[1])->getChildren())
+                if (auto* b = dynamic_cast<juce::ToggleButton*> (c); b != nullptr && b->getButtonText() == group.name)
+                {
+                    found = b->getToggleState() && b->getTooltip().isNotEmpty() && b->getWidth() > (int) (theme::cell() * (float) (b->getButtonText().length() + 4));
+                    b->setToggleState (false, juce::sendNotificationSync);
+                }
+            check (found && ! e.get (ids[1])->param (group.id)->on(), juce::String ("the switch ") + group.name);
+        }
+        for (const bool small : { false, true })
+            for (auto id : ids)
+            {
+                if (e.isCollapsed (id) != small)
+                    canvas.toggleCollapsed (id);
+                auto& v = *findView (m, id);
+                bool inside = true;
+                for (auto* c : v.getChildren())
+                    inside = inside && (! c->isVisible() || c->getBounds().isEmpty() || v.card().contains (c->getBounds()));
+                check (inside, kindOf (id) + (small ? " small: " : ": ") + "everything is inside, " + v.getLocalBounds().toString());
+            }
+        check (findView (m, ids[2])->getTooltip().isNotEmpty() && buttonOf (*findView (m, ids[2]), "") != nullptr, "an instrument that can't be loaded says so: " + findView (m, ids[2])->getTooltip());
+
+        // Messages travel along the cable, however it is drawn.
+        source->setDevice ({});
+        source->param ("channel")->value = 0.0f;
+        e.prepare (48000, 480, 2, 2);
+        juce::AudioBuffer<float> silence (2, 480), out (2, 480);
+        silence.clear();
+        int ticks = 3000;
+        const auto play = [&] (int n)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                e.process (silence.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 480);
+                if (i % 3 == 0)
+                    canvas.tick (++ticks / 30.0);
+            }
+            canvas.showAt (ticks / 30.0);
+        };
+        const auto tallest = [&]
+        {
+            float most = 0;
+            for (int x = 0; x < 200; ++x)
+                most = juce::jmax (most, canvas.waveAt (ids[0], (float) x).high);
+            return most;
+        };
+        play (300);
+        check (tallest() == 0 && ! canvas.hasSignal (ids[0]), "nothing moves while nothing is played");
+        stream.add (stream.numberOf ("Keyboard"), juce::MidiMessage::noteOn (1, 60, (juce::uint8) 110));
+        play (90);
+        check (tallest() > 3, "a key travels along the cable: " + juce::String (tallest(), 1));
+        for (const auto style : { Canvas::Signal::waves, Canvas::Signal::circles, Canvas::Signal::dashes, Canvas::Signal::plain })
+        {
+            canvas.setSignalStyle (style);
+            m.createComponentSnapshot (m.getLocalBounds(), true, 2.0f);
+        }
+        canvas.setSignalStyle (Canvas::Signal::waves);
+
+        check (MidiMonitor::describe (0x643c90) == "note C4  force 100" && MidiMonitor::describe (0x003c80) == "note C4 off" && MidiMonitor::describe (0x7f40b0) == "cc 64  127"
+                 && MidiMonitor::describe (0x4000e0) == "bend 0" && MidiMonitor::describe (0xfa) == "start" && MidiMonitor::describe (0).isEmpty(), "messages in words");
+        return failures;
+    }
+
     static int blocksTest (MainComponent& m)
     {
         int failures = 0;
@@ -1547,14 +1841,56 @@ private:
             play (1440, 200);
             check (picture().getPixelAt (picture().getWidth() / 3, 140).getBrightness() < 0.4f, "changes its colours");
             m.setScheme (theme::whiteOnBlack);
+            e.get (id)->param ("view")->value = 2.0f;
+            {
+                // Lines one behind the other: each has a summit at the tone and is flat elsewhere.
+                auto& hills = *dynamic_cast<juce::ToggleButton*> (buttonWith (v, "Ridges"));
+                hills.setToggleState (true, juce::sendNotificationSync);
+                check (e.get (id)->param ("ridges")->on(), "ridges are switched on");
+                play (288000, 200);
+                const auto lines = [&] (const juce::Image& image, int x)
+                {
+                    std::vector<int> at;
+                    for (int y = 1; y < display->getHeight() - 20; ++y)
+                        if (image.getPixelAt (x, y).getBrightness() > 0.35f && image.getPixelAt (x, y).getBrightness() >= image.getPixelAt (x, y - 1).getBrightness()
+                             && image.getPixelAt (x, y).getBrightness() > image.getPixelAt (x, y + 1).getBrightness())
+                            at.push_back (y);
+                    return at;
+                };
+                const auto image = picture();
+                const auto flat = lines (image, image.getWidth() * 2 / 3), summit = lines (image, image.getWidth() / 3);
+                int even = 0;
+                for (size_t i = 1; i < flat.size(); ++i)
+                    even += std::abs (flat[i] - flat[i - 1] - 9) <= 1 ? 1 : 0;
+                check (flat.size() > 18 && even >= (int) flat.size() - 2, "ridges: " + juce::String ((int) flat.size()) + " lines at equal distances");
+                check (! summit.empty() && ! flat.empty() && flat.front() - summit.front() > 25, "ridges: a tone is a mountain, " + juce::String (flat.empty() || summit.empty() ? 0 : flat.front() - summit.front()) + " high");
+                play (1440 * 3, 200);
+                const auto later = lines (picture(), image.getWidth() * 2 / 3);
+                check (later.size() > 2 && flat.size() > 2 && (later[2] - flat[2] + 9) % 9 == 3, "ridges: they move one pixel for each picture");
+                for (int colours = 1; colours <= 6; ++colours)
+                {
+                    e.get (id)->param ("colours")->value = (float) colours;
+                    play (1440, 200);
+                    check (lines (picture(), image.getWidth() * 2 / 3).size() > 18, "ridges in " + e.get (id)->param ("colours")->choices[colours]);
+                }
+                e.get (id)->param ("colours")->value = 0.0f;
+            }
             e.get (id)->param ("view")->value = 0.0f;
-            const auto start = juce::Time::getMillisecondCounterHiRes();
-            for (int i = 0; i < 30; ++i)
-                play (1440, 200);
-            const auto analysing = (juce::Time::getMillisecondCounterHiRes() - start) / 30;
-            for (int i = 0; i < 10; ++i)
-                display->createComponentSnapshot (display->getLocalBounds(), true, 2.0f);
-            const auto drawing = (juce::Time::getMillisecondCounterHiRes() - start) / 10 - analysing * 3;
+            double analysing = 0, drawing = 0;
+            for (const float drawn : { 2.0f, 0.0f })        // as ridges, then as colours
+            {
+                e.get (id)->param ("view")->value = drawn;
+                e.get (id)->param ("ridges")->value = drawn > 0 ? 1.0f : 0.0f;
+                const auto start = juce::Time::getMillisecondCounterHiRes();
+                for (int i = 0; i < 30; ++i)
+                    play (1440, 200);
+                const auto analysed = juce::Time::getMillisecondCounterHiRes();
+                for (int i = 0; i < 10; ++i)
+                    display->createComponentSnapshot (display->getLocalBounds(), true, 2.0f);
+                analysing = juce::jmax (analysing, (analysed - start) / 30);
+                drawing = juce::jmax (drawing, (juce::Time::getMillisecondCounterHiRes() - analysed) / 10);
+                check (true, juce::String (drawn > 0 ? "ridges" : "colours") + " take " + juce::String ((juce::Time::getMillisecondCounterHiRes() - analysed) / 10, 2) + " ms to draw");
+            }
             const auto before = juce::Time::getMillisecondCounterHiRes();
             for (int i = 0; i < 10; ++i)
                 m.createComponentSnapshot (m.getLocalBounds(), true, 2.0f);
@@ -2659,7 +2995,7 @@ private:
             }
         }
         failures += helpTest (m);
-        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + portTest (m) + recorderTest (m) + blocksTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
+        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + portTest (m) + recorderTest (m) + blocksTest (m) + midiTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
         std::cout << failures << " failed" << std::endl;
         setApplicationReturnValue (failures > 0 ? 1 : 0);
         quit();

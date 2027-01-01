@@ -23,6 +23,7 @@ for scheme in monokai twilight dracula "monokai light" "dracula light" "gruvbox 
     shot "${scheme/ /-}" --size 1360x500 --parallel --scheme "$scheme" &
 done
 shot node      --size 1360x560 --node &
+shot midi      --size 1560x620 --midi &
 shot recorder  --size 1360x520 --recorder &
 shot looper    --size 1360x860 --looper &
 shot spectrum  --size 1560x620 --spectrum --scheme monokai --colours 2 &

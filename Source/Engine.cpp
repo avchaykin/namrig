@@ -134,9 +134,13 @@ void Engine::process (const float* const* in, int numIn, float* const* out, int 
     auto level = fadeLevel.load (std::memory_order_relaxed);
     const auto tempo = juce::jlimit (20.0, 400.0, bpm.load (std::memory_order_relaxed));
 
+    // What was played during the last buffer sounds in this one: a little later, but evenly.
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+
     for (int done = 0; done < numSamples;)
     {
         const auto n = juce::jmin (blockSize, numSamples - done);
+        playHead.began = now - (numSamples - done) * 1000.0 / sampleRate;
         juce::AudioBuffer<float> block (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), n);
 
         for (int c = 0; c < block.getNumChannels(); ++c)
@@ -241,6 +245,14 @@ void Engine::leaveBatch()
 
     updateRouting();
     graph.rebuild();
+    if (! cutOff.empty())
+    {
+        // The buffer that is being played may still bring a key through the old cables. After it, nothing does.
+        const juce::ScopedLock sl (processLock);
+        for (auto uid : std::exchange (cutOff, {}))
+            if (auto* p = get (NodeID (uid)))
+                p->requestRelease();
+    }
     fadeIn();
     if (onChange)
         onChange();
@@ -252,7 +264,8 @@ std::vector<std::pair<String, String>> Engine::builtInKinds()
     return { { "input", "Input" }, { "output", "Output" }, { "nam", "NAM" }, { "cab", "Cab IR" },
              { "volume", "Volume" }, { "gate", "Noise gate" }, { "node", "Node" }, { "split", "Split" }, { "mix2", "Mix 2" }, { "mix4", "Mix 4" },
              { "switchin", "Input switch" }, { "switchout", "Output switch" },
-             { "board", "Pedalboard" }, { "looper1", "Looper 1ch" }, { "looper2", "Looper 2ch" }, { "looper", "Looper 4ch" }, { "recorder", "Recorder" }, { "spectrum", "Spectrum" } };
+             { "board", "Pedalboard" }, { "looper1", "Looper 1ch" }, { "looper2", "Looper 2ch" }, { "looper", "Looper 4ch" }, { "recorder", "Recorder" }, { "spectrum", "Spectrum" },
+             { "midiin", "MIDI input" }, { "midifilter", "MIDI filter" } };
 }
 
 std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
@@ -273,6 +286,8 @@ std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
     if (kind == "looper")  return std::make_unique<LooperProcessor> (4);
     if (kind == "spectrum") return std::make_unique<SpectrumProcessor>();
     if (kind == "recorder") return std::make_unique<RecorderProcessor>();
+    if (kind == "midiin")   return std::make_unique<MidiInputProcessor>();
+    if (kind == "midifilter") return std::make_unique<MidiFilterProcessor>();
     if (kind == "switchin" || kind == "switchout")
         return std::make_unique<SwitchProcessor> (kind == "switchin");
     return nullptr;
@@ -498,6 +513,7 @@ bool Engine::canConnect (const Cable& c) const
     return a != nullptr && b != nullptr && a != b
         && juce::isPositiveAndBelow (c.srcPort, a->numOutPorts)
         && juce::isPositiveAndBelow (c.dstPort, b->numInPorts)
+        && a->isMidi (false, c.srcPort) == b->isMidi (true, c.dstPort)
         && boardOf (c.src) == NodeID() && boardOf (c.dst) == NodeID()
         && std::find (cables.begin(), cables.end(), c) == cables.end()
         && ! leadsTo (c.dst, c.src);                // no feedback loops
@@ -525,7 +541,7 @@ bool Engine::leadsTo (NodeID from, NodeID to) const
 //==============================================================================
 bool Engine::canBePedal (const RigProcessor& p)
 {
-    return p.numInPorts == 1 && p.numOutPorts == 1 && p.kind != "board" && p.kind != "recorder" && p.kind != "spectrum" && p.kind != "node";
+    return p.numInPorts == 1 && p.numOutPorts == 1 && ! p.midiIn && ! p.midiOut && p.kind != "board" && p.kind != "recorder" && p.kind != "spectrum" && p.kind != "node";
 }
 
 std::vector<NodeID> Engine::getPedals (NodeID board) const
@@ -610,11 +626,22 @@ void Engine::disconnect (const Cable& c)
     cables.erase (it);
 }
 
+bool Engine::isMidi (const Cable& c) const
+{
+    const auto* p = get (c.src);
+    return p != nullptr && p->isMidi (false, c.srcPort);
+}
+
+bool Engine::canInsert (const Cable& c, NodeID id) const
+{
+    const auto* p = get (id);
+    return p != nullptr && p->numInPorts > 0 && p->numOutPorts > 0 && p->isMidi (true, 0) == isMidi (c) && p->isMidi (false, 0) == isMidi (c);
+}
+
 void Engine::insertInto (const Cable& cable, NodeID id)
 {
     const auto c = cable;
-    const auto* p = get (id);
-    if (p == nullptr || p->numInPorts == 0 || p->numOutPorts == 0)
+    if (! canInsert (c, id))
         return;
 
     const Batch batch (*this);
@@ -634,9 +661,15 @@ void Engine::routingChanged()
     channels of the audio devices. */
 void Engine::updateRouting()
 {
-    std::vector<Graph::Connection> wanted;
+    std::vector<Graph::Connection> wanted, midiWanted;
     const auto join = [&] (const Cable& c)
     {
+        if (isMidi (c))
+        {
+            midiWanted.push_back ({ { c.src, Graph::midiChannelIndex }, { c.dst, Graph::midiChannelIndex } });
+            wanted.push_back (midiWanted.back());
+            return;
+        }
         for (int side = 0; side < 2; ++side)
             wanted.push_back (half (c, side));
     };
@@ -673,6 +706,10 @@ void Engine::updateRouting()
             if (juce::isPositiveAndBelow (out->right, count))   wanted.push_back ({ { id, 1 }, { deviceOut, first + out->right } });
         }
     }
+
+    for (auto& c : std::exchange (midiCables, midiWanted))
+        if (std::find (midiWanted.begin(), midiWanted.end(), c) == midiWanted.end())
+            cutOff.insert (c.destination.nodeID.uid);
 
     for (auto id : getNodes())
         if (auto* looper = dynamic_cast<LooperProcessor*> (get (id)))
@@ -762,7 +799,7 @@ std::unique_ptr<RigProcessor> Engine::create (const ValueTree& t, bool withPlugi
     const auto kind = t[ids::kind].toString();
     std::unique_ptr<RigProcessor> p;
 
-    if (kind == "plugin")
+    if (kind == "plugin" || kind == "instrument")
     {
         juce::PluginDescription d;
         if (auto xml = t.getChildWithName ("PLUGIN").createXml())

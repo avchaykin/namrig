@@ -49,7 +49,10 @@ NodeView::NodeView (App& a, Canvas& c, NodeID nodeId, NodeID boardId) : id (node
         button (moveLeft, "←", "Move left", [this] { canvas.movePedal (id, -1); });
         button (moveRight, "→", "Move right", [this] { canvas.movePedal (id, 1); });
     }
-    addAndMakeVisible (meter);
+    if (proc()->midiOut)
+        addAndMakeVisible (*(monitor = std::make_unique<MidiMonitor>()));
+    else
+        addAndMakeVisible (meter);
 
     build();
     refresh();
@@ -191,7 +194,41 @@ void NodeView::build()
         for (auto* n : { "low", "high", "level" })
             rows.push_back (one (slider (n)));
     }
-    else if (p->kind == "plugin")
+    else if (p->kind == "midiin")
+    {
+        device = &make<juce::ComboBox>();
+        device->setTitle ("MIDI device");
+        device->setTooltip ("Which keyboard, pads or pedals are heard here. Add another MIDI input for another device");
+        device->onChange = [this]
+        {
+            if (auto* in = dynamic_cast<MidiInputProcessor*> (proc()); in != nullptr && device->getSelectedId() > 0)
+            {
+                app.engine.beginEdit();
+                in->setDevice (device->getSelectedId() == 1 ? String() : device->getItemText (device->getSelectedItemIndex()));
+                refresh();
+                canvas.edited();
+            }
+        };
+        midiChannel = &choice ("channel");
+        midiChannel->setTooltip ("Only what is sent on this MIDI channel, or on all of them");
+        rows.push_back ({ { { device, 0 } }, "device", 4 });
+        rows.push_back ({ { { midiChannel, 0 } }, "channel", 4 });
+    }
+    else if (p->kind == "midifilter")
+    {
+        for (size_t i = 0; i < MidiFilterProcessor::groups.size(); i += 2)
+        {
+            Row row;
+            for (auto& group : { MidiFilterProcessor::groups[i], MidiFilterProcessor::groups[i + 1] })
+            {
+                auto& b = toggle (group.id, group.name);
+                b.setTooltip (group.tip);
+                row.items.push_back ({ &b, 0 });
+            }
+            rows.push_back (std::move (row));
+        }
+    }
+    else if (p->kind == "plugin" || p->kind == "instrument")
     {
         openButton = &make<juce::TextButton> ("Open editor");
         openButton->onClick = [this]
@@ -323,7 +360,9 @@ void NodeView::build()
         colours.setTooltip ("The colours of the spectrogram, from soft to loud");
         auto& lowest = slider ("floor");
         lowest.setTooltip ("The softest sound that is shown");
-        rows.push_back ({ { { &colours, 126 }, { &lowest, 0 } }, {}, 0 });
+        auto& hills = toggle ("ridges", "Ridges");
+        hills.setTooltip ("Draws the spectrogram as lines, one behind the other, like the cover of Joy Division's \"Unknown Pleasures\"");
+        rows.push_back ({ { { &colours, 126 }, { &hills, 84 }, { &lowest, 0 } }, {}, 0 });
     }
     else if (p->kind == "board")
     {
@@ -581,7 +620,7 @@ void NodeView::resized()
         auto line = area.removeFromTop (r.height);
         area.removeFromTop (2 + r.gap);
         if (r.label.isNotEmpty())
-            line.removeFromLeft (r.label == "device" ? 56 : r.label == "click" || r.label == "snap" || r.label == "start" || r.label == "live" ? 42 : 34);
+            line.removeFromLeft (r.label == "device" || r.label == "channel" ? 56 : r.label == "click" || r.label == "snap" || r.label == "start" || r.label == "live" ? 42 : 34);
 
         int fixed = 0, flexible = 0;
         for (auto& [c, w] : r.items)
@@ -598,6 +637,8 @@ void NodeView::resized()
         }
     }
     meter.setBounds (area.removeFromTop (rowHeight));
+    if (monitor != nullptr)
+        monitor->setBounds (meter.getBounds());
 }
 
 //==============================================================================
@@ -717,8 +758,14 @@ void NodeView::refresh()
     {
         info = plugin->description.manufacturerName + " / "
              + (plugin->description.pluginFormatName == "AudioUnit" ? "AU" : plugin->description.pluginFormatName);
+        if (p->midiIn && ! canvas.isPortUsed (id, true, 0))
+            info = "connect a MIDI input to play it";
         openButton->setButtonText (plugin->getInstance() != nullptr ? "Open editor" : "Load plugin");
     }
+    else if (auto* keys = dynamic_cast<MidiInputProcessor*> (p))
+        refreshMidiInput (*keys);
+    else if (p->kind == "midifilter")
+        info = p->isOff() ? "off: everything passes" : "lets through what is ticked";
     else if (p->kind == "split")
     {
         size->setSelectedItemIndex ((int) p->param ("mode")->get(), juce::dontSendNotification);
@@ -784,6 +831,32 @@ void NodeView::refresh()
         repaint (collapsed ? getLocalBounds() : card().removeFromTop (headerHeight));
 }
 
+void NodeView::refreshMidiInput (MidiInputProcessor& in)
+{
+    auto connected = app.midiDevices();
+    const auto wanted = in.getDevice();
+    const auto count = connected.size();
+    const bool missing = wanted.isNotEmpty() && ! connected.contains (wanted);
+    if (missing)
+        connected.add (wanted);
+    juce::StringArray listed;
+    for (int i = 1; i < device->getNumItems(); ++i)
+        listed.add (device->getItemText (i));
+    if (device->getNumItems() == 0 || listed != connected)
+    {
+        device->hidePopup();        // it would choose by numbers that now mean others
+        device->clear (juce::dontSendNotification);
+        device->addItem ("all devices", 1);
+        device->addItemList (connected, 2);
+    }
+    device->setSelectedId (wanted.isEmpty() ? 1 : connected.indexOf (wanted) + 2, juce::dontSendNotification);
+    midiChannel->setSelectedItemIndex (juce::roundToInt (in.param ("channel")->get()), juce::dontSendNotification);
+
+    info = count == 0 ? String ("no MIDI device is connected") : String (count) + (count == 1 ? " device connected" : " devices connected");
+    if (missing && count > 0)
+        info = "this device is not connected";
+}
+
 void NodeView::updateMeters()
 {
     auto* p = proc();
@@ -795,7 +868,10 @@ void NodeView::updateMeters()
         peak = pedals.back()->lastPeak();       // what leaves the board
     shownOut = juce::jmax (peak, shownOut * 0.85f);
     p->inPeak = 0;
-    meter.update (peak);
+    if (monitor != nullptr)
+        monitor->update (p->lastMidi, peak > 0.1f);
+    else
+        meter.update (peak);
     if (record != nullptr)
         refreshRecorder();
     else if (midiButton != nullptr)
@@ -1478,10 +1554,23 @@ void NodeView::paintOverChildren (juce::Graphics& g)
             const auto r = size + (hover ? 2.0f : 0.0f);
             const auto dot = Rectangle<float> (r * 2, r * 2).withCentre (at);
             const bool used = canvas.isPortUsed (id, input, i);
-            g.setColour (used || hover ? theme::signal() : theme::paper());
-            g.fillEllipse (dot);
-            g.setColour (used || hover ? theme::signal() : theme::line());
-            g.drawEllipse (dot, juce::jmin (3.0f, theme::rule()));
+            const auto inside = used || hover ? theme::signal() : theme::paper(), edge = used || hover ? theme::signal() : theme::line();
+            const auto thickness = juce::jmin (3.0f, theme::rule());
+            if (p->isMidi (input, i))       // square
+            {
+                const auto box = dot.reduced (0.5f);
+                g.setColour (inside);
+                g.fillRect (box);
+                g.setColour (edge);
+                g.drawRect (box, thickness);
+            }
+            else
+            {
+                g.setColour (inside);
+                g.fillEllipse (dot);
+                g.setColour (edge);
+                g.drawEllipse (dot, thickness);
+            }
 
             if (const auto label = collapsed ? String() : portLabel (input, i); label.length() == 1)
             {

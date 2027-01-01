@@ -613,6 +613,8 @@ static String describeBlock (const Engine& e, NodeID id)
 
     if (auto* in = dynamic_cast<InputProcessor*> (p))
         settings.add (in->left == in->right ? "channel " + channel (in->left) : "channels " + channel (in->left) + " and " + channel (in->right));
+    else if (auto* keys = dynamic_cast<MidiInputProcessor*> (p))
+        settings.add (keys->getDevice().isEmpty() ? String ("all devices") : keys->getDevice());
     else if (auto* nam = dynamic_cast<NamProcessor*> (p))
         name << " \"" << (nam->getFile() == File() ? String ("empty") : nam->getFile().getFileNameWithoutExtension()) << "\"";
     else if (auto* cab = dynamic_cast<CabProcessor*> (p))

@@ -136,6 +136,9 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ComboBox *device = nullptr, *left = nullptr, *right = nullptr, *size = nullptr;
     LevelMeter meter { "out" };
+    std::unique_ptr<MidiMonitor> monitor;                        // instead of the meter, in blocks that send MIDI
+    juce::ComboBox* midiChannel = nullptr;
+    void refreshMidiInput (MidiInputProcessor&);
     juce::String info, error;
     bool collapsed = false;
     juce::Time lastPress, previousPress;                         // on this block, not on its controls

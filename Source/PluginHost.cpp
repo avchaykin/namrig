@@ -23,6 +23,7 @@ PluginCatalog::PluginCatalog (File f)
     {
         if (auto* list = xml->getChildByName ("KNOWNPLUGINS"))
             known.recreateFromXml (*list);
+        instrumentsScanned = xml->getBoolAttribute ("instruments");
         for (auto* e : xml->getChildWithTagNameIterator ("FAILED"))
             failed.add (e->getStringAttribute ("id"));
     }
@@ -36,6 +37,7 @@ void PluginCatalog::save()
         return;
 
     juce::XmlElement xml ("PLUGINS");
+    xml.setAttribute ("instruments", instrumentsScanned.load());
     if (auto list = known.createXml())
         xml.addChildElement (list.release());
     for (auto& id : getFailed())
@@ -47,10 +49,20 @@ void PluginCatalog::save()
 
 std::vector<PluginDescription> PluginCatalog::getEffects() const
 {
+    // Some plugins describe themselves without loading and report 0/0 channels.
+    return sorted ([] (auto& d) { return ! d.isInstrument && (d.numInputChannels > 0 || d.numOutputChannels == 0); });
+}
+
+std::vector<PluginDescription> PluginCatalog::getInstruments() const
+{
+    return sorted ([] (auto& d) { return d.isInstrument; });
+}
+
+std::vector<PluginDescription> PluginCatalog::sorted (const std::function<bool (const PluginDescription&)>& wanted) const
+{
     std::vector<PluginDescription> result;
     for (auto& d : known.getTypes())
-        // Some plugins describe themselves without loading and report 0/0 channels.
-        if (! d.isInstrument && (d.numInputChannels > 0 || d.numOutputChannels == 0))
+        if (wanted (d))
             result.push_back (d);
 
     std::sort (result.begin(), result.end(), [] (auto& a, auto& b)
@@ -104,8 +116,7 @@ void PluginCatalog::startScan (bool everything)
     {
         for (auto& id : format->searchPathsForPlugins (format->getDefaultLocationsToSearch(), true, false))
         {
-            // Instruments and MIDI processors have no use in a guitar chain.
-            if (id.startsWith ("AudioUnit:Synths/") || id.startsWith ("AudioUnit:MidiEffects/"))
+            if (id.startsWith ("AudioUnit:MidiEffects/"))      // they have no sound
                 continue;
             if (skip.contains (id) || (! everything && known.isListingUpToDate (id, *format)))
                 continue;
@@ -116,6 +127,8 @@ void PluginCatalog::startScan (bool everything)
     total = (int) jobs.size();
     remaining = (int) jobs.size();
     ++generation;
+    if (jobs.empty() && ! instrumentsScanned.exchange (true))
+        save();
 
     for (auto& [format, id] : jobs)
         pool.addJob ([this, f = format, i = id]
@@ -123,7 +136,11 @@ void PluginCatalog::startScan (bool everything)
             if (! cancelled)
                 scanOne (f, i);
             if (--remaining == 0)
+            {
+                if (! cancelled)
+                    instrumentsScanned = true;
                 save();
+            }
             ++generation;
         });
 }
@@ -241,7 +258,8 @@ std::unique_ptr<juce::AudioPluginInstance> PluginCatalog::create (const PluginDe
 
 //==============================================================================
 PluginProcessor::PluginProcessor (const PluginDescription& d, std::unique_ptr<juce::AudioPluginInstance> instance, String e)
-    : RigProcessor ("plugin", d.name, 1, 1, Bypass::dry),
+    : RigProcessor (d.isInstrument ? "instrument" : "plugin", d.name, d.isInstrument ? 0 : 1, 1,
+                    d.isInstrument ? Bypass::mute : Bypass::dry, 0, 0, d.isInstrument),
       description (d), plugin (std::move (instance)), error (std::move (e))
 {
     if (plugin != nullptr)
@@ -268,7 +286,7 @@ void PluginProcessor::chooseLayout()
     const auto attempt = [this] (const Set& in, const Set& out)
     {
         auto layout = plugin->getBusesLayout();
-        if (layout.inputBuses.isEmpty() || layout.outputBuses.isEmpty())
+        if ((layout.inputBuses.isEmpty() && ! midiIn) || layout.outputBuses.isEmpty())
             return false;
         for (int i = 0; i < layout.inputBuses.size(); ++i)
             layout.inputBuses.getReference (i) = i == 0 ? in : Set::disabled();     // no side chains
@@ -277,14 +295,21 @@ void PluginProcessor::chooseLayout()
         return plugin->setBusesLayout (layout);
     };
 
-    if (! (attempt (Set::stereo(), Set::stereo()) || attempt (Set::mono(), Set::stereo()) || attempt (Set::mono(), Set::mono())))
+    if (midiIn)
+    {
+        // Many have inputs for side chains and outputs for single drums. The first output has to be enough.
+        if (! (attempt (Set::disabled(), Set::stereo()) || attempt (Set::stereo(), Set::stereo()) || attempt (Set::disabled(), Set::mono())))
+            if (auto* bus = plugin->getBus (false, 0))
+                bus->setCurrentLayout (Set::stereo());
+    }
+    else if (! (attempt (Set::stereo(), Set::stereo()) || attempt (Set::mono(), Set::stereo()) || attempt (Set::mono(), Set::mono())))
     {
         // Some plugins refuse to switch side chains off; keep those but ask for a stereo main bus.
         if (auto* bus = plugin->getBus (true, 0))   bus->setCurrentLayout (Set::stereo());
         if (auto* bus = plugin->getBus (false, 0))  bus->setCurrentLayout (Set::stereo());
     }
 
-    mainIns = plugin->getMainBusNumInputChannels();
+    mainIns = midiIn ? 0 : plugin->getMainBusNumInputChannels();
     mainOuts = plugin->getMainBusNumOutputChannels();
 }
 
@@ -301,7 +326,8 @@ void PluginProcessor::prepare (double sampleRate, int maxBlock)
     prepared = true;
 
     work.setSize (juce::jmax (1, plugin->getTotalNumInputChannels(), plugin->getTotalNumOutputChannels()), maxBlock);
-    midi.ensureSize (2048);
+    midi.ensureSize (4096);
+    requestRelease();
     setLatency (plugin->getLatencySamples());
 }
 
@@ -314,10 +340,26 @@ void PluginProcessor::releaseResources()
     }
 }
 
+/** Takes the messages over for render(). What is left in the buffer would go to nobody. */
+void PluginProcessor::handleMidi (juce::MidiBuffer& incoming, int)
+{
+    midi.clear();
+    heldBefore = held;
+    if (takeRelease())
+        held.releaseAll (midi, 0);
+    midi.addEvents (incoming, 0, -1, 0);
+    for (const auto m : incoming)
+        held.follow (m.data, m.numBytes);
+}
+
 void PluginProcessor::render (juce::AudioBuffer<float>& b)
 {
     if (plugin == nullptr || ! prepared)
+    {
+        if (midiIn)
+            b.clear();      // nothing has come in that could pass
         return;
+    }
 
     const auto n = b.getNumSamples();
     juce::AudioBuffer<float> view (work.getArrayOfWritePointers(), work.getNumChannels(), n);
@@ -334,11 +376,19 @@ void PluginProcessor::render (juce::AudioBuffer<float>& b)
             view.copyFrom (c, 0, b, c, 0, n);
     }
 
-    midi.clear();
+    if (! midiIn)
+        midi.clear();
     {
         const juce::ScopedTryLock sl (plugin->getCallbackLock());
         if (! sl.isLocked() || plugin->isSuspended())
+        {
             view.clear();
+            if (midiIn && ! midi.isEmpty())
+            {
+                held = heldBefore;      // it didn't hear this, and there may have been the end of a note in it
+                requestRelease();
+            }
+        }
         else
         {
             plugin->setPlayHead (getPlayHead());
@@ -346,6 +396,8 @@ void PluginProcessor::render (juce::AudioBuffer<float>& b)
         }
     }
 
+    if (mainOuts == 0 && midiIn)
+        b.clear();
     if (mainOuts > 0)
         for (int c = 0; c < 2; ++c)
             b.copyFrom (c, 0, view, juce::jmin (c, mainOuts - 1), 0, n);

@@ -3,6 +3,7 @@
 #include "Player.h"
 #include "DeviceOut.h"
 #include "Looper.h"
+#include "Midi.h"
 #include "NamProcessor.h"
 #include "PluginHost.h"
 #include "Recorder.h"
@@ -14,7 +15,7 @@
 
 using NodeID = juce::AudioProcessorGraph::NodeID;
 
-/** A connection on the canvas. It carries a stereo pair. */
+/** A connection on the canvas. It carries a stereo pair, or MIDI if it begins at such a port. */
 struct Cable
 {
     NodeID src;
@@ -109,6 +110,10 @@ public:
     bool canConnect (const Cable&) const;
     bool connect (const Cable&);
     void disconnect (const Cable&);
+    /** Along the cables. */
+    bool leadsTo (NodeID from, NodeID to) const;
+    bool isMidi (const Cable&) const;
+    bool canInsert (const Cable&, NodeID) const;    // it passes on what this cable carries
     void insertInto (const Cable&, NodeID);     // puts a block into an existing cable
     void routingChanged();                      // after changing the channels of an input or output
 
@@ -158,7 +163,7 @@ private:
     using Graph = juce::AudioProcessorGraph;
     using UK = Graph::UpdateKind;
 
-    struct PlayHead final : juce::AudioPlayHead
+    struct PlayHead final : RigPlayHead
     {
         juce::Optional<PositionInfo> getPosition() const override { return info; }
         PositionInfo info;
@@ -175,7 +180,6 @@ private:
     void updateRouting();
     /** Where the channels of its device are among all outputs: the first, and how many. */
     std::pair<int, int> channelsOf (const OutputProcessor&) const;
-    bool leadsTo (NodeID from, NodeID to) const;
     void prepareGraph();
     void enterBatch();
     void leaveBatch();
@@ -191,6 +195,8 @@ private:
     };
     Limiter mainLimiter;
     static Graph::Connection half (const Cable&, int side);
+    std::vector<Graph::Connection> midiCables;      // as of the last updateRouting()
+    std::set<juce::uint32> cutOff;                  // blocks that have lost one of these since
 
     PluginCatalog& catalog;
     Graph graph;

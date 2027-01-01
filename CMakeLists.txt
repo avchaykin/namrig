@@ -110,6 +110,7 @@ set(ENGINE_SOURCES
     Source/PluginHost.cpp
     Source/Recorder.cpp
     Source/Looper.cpp
+    Source/Midi.cpp
     Source/Spectrum.cpp
     Source/Player.cpp
     Source/DeviceOut.cpp
@@ -174,7 +175,7 @@ target_compile_definitions(NamRigTests PRIVATE ${COMMON_DEFS}
 target_link_libraries(NamRigTests PRIVATE namcore_objs mp3lame ${COMMON_LIBS})
 
 enable_testing()
-foreach(suite IN ITEMS nam routing state drift fuzz library recorder looper tracks player plugins)
+foreach(suite IN ITEMS nam routing state drift fuzz library recorder looper tracks player plugins midi)
     add_test(NAME ${suite} COMMAND NamRigTests ${suite})
 endforeach()
 

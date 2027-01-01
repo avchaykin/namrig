@@ -1,6 +1,7 @@
 // Offline tests for everything below the user interface.
 // Usage: NamRigTests <suite>...   (no argument: all suites)
 
+#include "MidiInputs.h"
 #include "Engine.h"
 #include "Library.h"
 #include "Recorder.h"
@@ -10,7 +11,9 @@
 
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <random>
+#include <set>
 #include <thread>
 
 #include "NAM/dsp.h"
@@ -745,6 +748,22 @@ static void testFuzz()
         }
     });
 
+    std::thread keyboard ([&]
+    {
+        std::mt19937 any ((unsigned) seed + 1);
+        for (auto& stream = MidiInputProcessor::stream; ! stop; juce::Thread::sleep (1))
+            for (int i = 0; i < 4; ++i)
+            {
+                const juce::uint8 data[] = { (juce::uint8) (0x80 + any() % 0x80), (juce::uint8) (any() % 128), (juce::uint8) (any() % 128) };
+                if (data[0] != 0xf0 && data[0] != 0xf7)
+                    stream.add (stream.numberOf ("Fuzz"), juce::MidiMessage (data, juce::MidiMessage::getMessageLengthFromFirstByte (data[0])));
+            }
+    });
+    juce::OwnedArray<juce::PluginDescription> synth;
+   #if JUCE_MAC
+    PluginCatalog::scanHere ("AudioUnit", "AudioUnit:Synths/aumu,dls ,appl", synth);
+   #endif
+
     std::mt19937 random ((unsigned) seed);
     const auto pick = [&] (int n) { return (int) (random() % (unsigned) juce::jmax (1, n)); };
     const auto kinds = Engine::builtInKinds();
@@ -775,7 +794,8 @@ static void testFuzz()
                 if (nodes.size() < 14) { e.beginEdit(); e.add (kinds[(size_t) pick ((int) kinds.size())].first, { pick (900), pick (600) }); }
                 break;
             case 2:
-                if (nodes.size() < 14) { e.beginEdit(); e.addNam (model (models[pick (4)]), {}); }
+                if (nodes.size() < 14 && ! synth.isEmpty() && pick (3) == 0) { e.beginEdit(); e.addPlugin (*synth[0], {}); }
+                else if (nodes.size() < 14) { e.beginEdit(); e.addNam (model (models[pick (4)]), {}); }
                 break;
             case 3: case 4: case 5: case 6:
                 if (e.get (any) != nullptr && e.get (other) != nullptr)
@@ -808,6 +828,7 @@ static void testFuzz()
 
     stop = true;
     audio.join();
+    keyboard.join();
     check (blocks > 500, String (blocks.load()) + " blocks played during " + String (edits) + " edits");
     check (bad == 0, "no invalid or clipped samples");
     e.clear();
@@ -3497,6 +3518,561 @@ static void testLooper()
     }
 }
 
+//==============================================================================
+/** Takes the place of an instrument: remembers what it is told and sounds while a key is down. */
+class MidiProbe final : public RigProcessor
+{
+public:
+    MidiProbe() : RigProcessor ("probe", "Probe", 0, 1, Bypass::none, 0, 0, true) {}
+    struct Heard { juce::int64 at; int a, b, c; };
+    std::vector<Heard> heard;
+    std::set<std::pair<int, int>> down;
+    std::map<int, int> controls;
+    juce::int64 time = 0;
+    bool silent() const { return down.empty(); }
+    int count (int status) const { return (int) std::count_if (heard.begin(), heard.end(), [=] (auto& h) { return h.a == status; }); }
+
+private:
+    void handleMidi (juce::MidiBuffer& midi, int) override
+    {
+        for (const auto m : midi)
+        {
+            const int a = m.data[0], b = m.numBytes > 1 ? m.data[1] : 0, c = m.numBytes > 2 ? m.data[2] : 0;
+            heard.push_back ({ time + m.samplePosition, a, b, c });
+            if ((a & 0xf0) == 0x90 && c > 0)
+                down.insert ({ a & 15, b });
+            else if ((a & 0xf0) == 0x90 || (a & 0xf0) == 0x80)
+                down.erase ({ a & 15, b });
+            else if ((a & 0xf0) == 0xb0)
+                controls[b] = c;
+        }
+    }
+    void render (Audio& b) override
+    {
+        for (int c = 0; c < 2; ++c)
+            juce::FloatVectorOperations::fill (b.getWritePointer (c), silent() ? 0.0f : 0.25f, b.getNumSamples());
+        time += b.getNumSamples();
+    }
+};
+
+/** Hands on everything, but takes its time. */
+struct SlowMidi final : RigProcessor
+{
+    SlowMidi() : RigProcessor ("slow", "Slow", 0, 0, Bypass::none, 0, 0, true, true) {}
+    void handleMidi (juce::MidiBuffer&, int) override { juce::Thread::sleep (4); }
+    void render (Audio&) override {}
+};
+
+static void testMidiCut()
+{
+    // A cable is pulled out while the buffer that is being played brings another key through it.
+    using Message = juce::MidiMessage;
+    auto& stream = MidiInputProcessor::stream;
+    const auto keyboard = stream.numberOf ("Keyboard");
+    PluginCatalog catalog;
+    Engine e (catalog);
+    e.prepare (48000, 256, 2, 2);
+    auto made = std::make_unique<MidiProbe>();
+    auto* probe = made.get();
+    const auto in = e.add ("midiin", {}), slow = e.add (std::make_unique<SlowMidi>(), {}), filter = e.add ("midifilter", {}), end = e.add (std::move (made), {}), out = e.add ("output", {});
+    const Cable cut { slow, 0, filter, 0 };
+    check (e.connect ({ in, 0, slow, 0 }) && e.connect (cut) && e.connect ({ filter, 0, end, 0 }) && e.connect ({ end, 0, out, 0 }), "a slow block between the keys and the filter");
+    Audio silence (2, 256);
+    silence.clear();
+    std::atomic<bool> playing { true };
+    std::atomic<int> played { 0 };
+    std::thread audio ([&]
+    {
+        for (int i = 0; playing; ++i)
+        {
+            stream.add (keyboard, Message::noteOn (1, 30 + i % 60, (juce::uint8) 100));
+            run (e, silence, 2, 256);
+            ++played;
+        }
+    });
+    const auto wait = [&] (int n) { const auto until = played + n; while (played < until) juce::Thread::sleep (1); };
+    int hanging = 0, heard = 0;
+    for (int i = 0; i < 25; ++i)
+    {
+        wait (3);
+        heard += probe->down.empty() ? 0 : 1;
+        e.disconnect (cut);
+        wait (3);
+        hanging += probe->down.empty() ? 0 : 1;
+        e.connect (cut);
+    }
+    playing = false;
+    audio.join();
+    check (heard > 20 && hanging == 0, "pulled out 25 times while playing: " + String (heard) + " times keys were heard, " + String (hanging) + " times some went on");
+}
+
+static void testMidi()
+{
+    testMidiCut();
+    using Message = juce::MidiMessage;
+    auto& stream = MidiInputProcessor::stream;
+    const auto keyboard = stream.numberOf ("Keyboard"), pads = stream.numberOf ("Pads");
+    check (keyboard != pads && stream.numberOf ("Keyboard") == keyboard, "each device has a number");
+    check (MidiInputs::labelFor ("Keys", {}) == "Keys" && MidiInputs::labelFor ("Keys", { "Keys" }) == "Keys (2)" && MidiInputs::labelFor ("Keys", { "Keys", "Keys (2)" }) == "Keys (3)"
+             && MidiInputs::labelFor ("Keys", { "Keys (2)" }) == "Keys", "two of the same model have different names");
+    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+    const auto send = [&] (int device, Message m, double ago = 0) { m.setTimeStamp ((now() - ago) / 1000); stream.add (device, m); };
+    const auto on = [] (int note, int channel = 1) { return Message::noteOn (channel, note, (juce::uint8) 100); };
+    const auto off = [] (int note, int channel = 1) { return Message::noteOff (channel, note, (juce::uint8) 0); };
+
+    PluginCatalog catalog;
+    {
+        // The groups of the filter.
+        using F = MidiFilterProcessor;
+        const auto group = [] (const Message& m) { return F::groupOf (m.getRawData()); };
+        check (group (on (60)) == F::notes && group (off (60)) == F::notes && group (Message::pitchWheel (1, 9000)) == F::bend
+                 && group (Message::channelPressureChange (1, 5)) == F::touch && group (Message::aftertouchChange (1, 60, 5)) == F::touch
+                 && group (Message::programChange (1, 5)) == F::program, "filter: notes, bend, touch, program");
+        std::map<int, int> wanted;
+        for (int cc : { 64, 66, 67, 69 })                       wanted[cc] = F::pedals;
+        for (int cc : { 1, 2, 33, 34 })                         wanted[cc] = F::modulation;
+        for (int cc : { 4, 7, 8, 10, 11, 36, 39, 40, 42, 43 })  wanted[cc] = F::volume;
+        for (int cc : { 0, 32 })                                wanted[cc] = F::program;
+        for (int cc : { 5, 37, 65, 68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 84, 91, 92, 93, 94, 95 })   wanted[cc] = F::sound;
+        for (int cc = 120; cc < 128; ++cc)                      wanted[cc] = -1;
+        int wrong = 0;
+        for (int cc = 0; cc < 128; ++cc)
+            wrong += group (Message::controllerEvent (3, cc, 64)) != (wanted.count (cc) > 0 ? wanted[cc] : (int) F::otherControls) ? 1 : 0;
+        check (wrong == 0, "filter: every controller is in its group");
+        check (group (Message::midiStart()) == F::transport && group (Message::midiStop()) == F::transport && group (Message::midiContinue()) == F::transport
+                 && group (Message::midiClock()) == F::transport && group (Message::songPositionPointer (4)) == F::transport, "filter: transport");
+    }
+
+    Engine e (catalog);
+    e.prepare (48000, 1024, 2, 2);
+    Audio silence (2, 1024);
+    silence.clear();
+    const auto play = [&] (int blocks = 1) { Audio out; for (int i = 0; i < blocks; ++i) out = run (e, silence, 2, 1024); return out; };
+    const auto add = [&]
+    {
+        auto p = std::make_unique<MidiProbe>();
+        auto* raw = p.get();
+        return std::pair { e.add (std::move (p), {}), raw };
+    };
+
+    const auto in = e.add ("midiin", {}), filter = e.add ("midifilter", {}), out = e.add ("output", {}), gate = e.add ("gate", {}), input = e.add ("input", {});
+    auto [probeId, probePointer] = add();
+    auto* probe = probePointer;
+    auto* source = dynamic_cast<MidiInputProcessor*> (e.get (in));
+
+    // Sound and MIDI don't mix.
+    check (e.get (in)->numInPorts == 0 && e.get (in)->numOutPorts == 1 && e.get (filter)->numInPorts == 1 && e.get (filter)->numOutPorts == 1, "ports");
+    check (! e.canConnect ({ in, 0, gate, 0 }) && ! e.canConnect ({ in, 0, out, 0 }) && ! e.canConnect ({ input, 0, filter, 0 }) && ! e.canConnect ({ input, 0, probeId, 0 })
+             && ! e.canConnect ({ probeId, 0, filter, 0 }) && ! e.canConnect ({ filter, 0, gate, 0 }), "MIDI ports connect only with each other");
+    check (e.connect ({ in, 0, filter, 0 }) && e.connect ({ filter, 0, probeId, 0 }) && e.connect ({ probeId, 0, out, 0 }) && e.connect ({ input, 0, gate, 0 }) && e.connect ({ gate, 0, out, 0 }),
+           "a keyboard, a filter and an instrument, beside a guitar");
+    check (! e.canConnect ({ filter, 0, filter, 0 }), "no loops");
+    check (! Engine::canBePedal (*e.get (in)) && ! Engine::canBePedal (*e.get (filter)) && ! Engine::canBePedal (*probe), "these are no pedals");
+    {
+        const Cable sound { gate, 0, out, 0 }, midi { in, 0, filter, 0 };
+        const auto cables = e.getCables();
+        check (! e.canInsert (sound, e.add ("midifilter", {})) && ! e.canInsert (midi, e.add ("gate", {})), "a block doesn't fit into a cable of the other kind");
+        e.insertInto (sound, e.getNodes().back());
+        e.insertInto (midi, e.getNodes().back());
+        const auto last = e.getNodes();
+        e.insertInto (sound, last[last.size() - 2]);
+        check (e.getCables().size() >= cables.size(), "and nothing is torn apart when one tries");
+        for (auto id : std::vector<NodeID> (last.end() - 2, last.end()))
+            e.remove (id, true);
+        check (e.getCables().size() == cables.size() && e.isMidi (midi) && ! e.isMidi (sound), "then all is as before");
+    }
+
+    // Time.
+    play (8);
+    probe->heard.clear();
+    send (keyboard, on (60), 15);
+    send (keyboard, off (60), 12);
+    send (keyboard, on (64), 5);
+    play();
+    check (probe->heard.size() == 3, "three messages arrive");
+    if (probe->heard.size() == 3)
+    {
+        near ((double) (probe->heard[1].at - probe->heard[0].at), 144, 1.1, "what is 3 ms apart stays 3 ms apart");
+        near ((double) (probe->heard[2].at - probe->heard[1].at), 336, 1.1, "and 7 ms");
+    }
+    check (probe->down.size() == 1, "the second key is down");
+    check (play().getMagnitude (0, 0, 1024) > 0.2f, "and heard");
+    send (keyboard, off (64));
+    play();
+    check (probe->silent() && play (2).getMagnitude (0, 512, 512) < 1e-6f, "and released");
+    {
+        // A buffer of the device that is larger than ours is played in pieces.
+        probe->heard.clear();
+        const auto start = probe->time;
+        send (keyboard, on (60), 70);
+        send (keyboard, off (60), 20);
+        Audio big (2, 4096), result (2, 4096);
+        big.clear();
+        const float* const ins[] = { big.getReadPointer (0), big.getReadPointer (1) };
+        float* const outs[] = { result.getWritePointer (0), result.getWritePointer (1) };
+        e.process (ins, 2, outs, 2, 4096);
+        check (probe->heard.size() == 2, "both arrive in a large buffer");
+        if (probe->heard.size() == 2)
+        {
+            near ((double) (probe->heard[1].at - probe->heard[0].at), 2400, 1.1, "50 ms apart in a large buffer");
+            check (probe->heard[0].at - start < 1300 && probe->heard[0].at - start > 300, "at the right place in it: " + String (probe->heard[0].at - start));
+        }
+    }
+    probe->heard.clear();
+    send (keyboard, on (60), 3000);
+    send (keyboard, off (60), 2900);
+    send (keyboard, Message::controllerEvent (1, 7, 90), 2800);
+    play();
+    check (probe->count (0x90) == 0 && probe->controls[7] == 90, "keys from long ago are not played, but knobs count");
+
+    // No key may go on for ever.
+    const auto hold = [&]
+    {
+        send (keyboard, on (60));
+        send (keyboard, on (67, 3));
+        send (keyboard, Message::controllerEvent (1, 64, 127));
+        send (keyboard, Message::pitchWheel (1, 12000));
+        play();
+        const bool held = probe->down.size() == 2 && probe->controls[64] == 127;
+        probe->heard.clear();
+        return held;
+    };
+    const auto freed = [&] { play(); return probe->silent() && probe->controls[64] == 0 && std::any_of (probe->heard.begin(), probe->heard.end(), [] (auto& h) { return h.a == 0xe0 && h.b == 0 && h.c == 64; }); };
+    check (hold(), "two keys, a pedal and the wheel");
+    play (4);
+    check (probe->down.size() == 2 && probe->heard.empty(), "stay down");
+    stream.lost (pads);
+    source->setDevice ("Keyboard");
+    play();
+    check (probe->silent(), "another choice of device lets go");
+    hold();
+    stream.lost (pads);
+    play();
+    check (probe->down.size() == 2, "another device may go");
+    source->setDevice ({});
+    play();
+    hold();
+    send (pads, on (40));
+    play();
+    check (probe->down.size() == 3, "two devices play together");
+    stream.lost (pads);
+    play();
+    check (probe->down.size() == 2 && probe->down.count ({ 9, 40 }) == 0 && probe->down.count ({ 0, 40 }) == 0 && probe->controls[64] == 127, "one of them goes: the other keeps its keys and its pedal");
+    {
+        // What the computer's clock says after 50 days doesn't matter.
+        send (keyboard, on (72), 4294967296.0);
+        play();
+        check (probe->down.count ({ 0, 72 }) == 1, "a key with an impossible time is played now");
+        send (keyboard, off (72), 4294967296.0);
+        play();
+        check (probe->down.count ({ 0, 72 }) == 0, "and released");
+    }
+    source->setDevice ("Keyboard");
+    play();
+    hold();
+    stream.lost (keyboard);
+    check (freed(), "the device is unplugged");
+    send (pads, on (40));
+    play();
+    check (probe->silent(), "only the chosen device is heard");
+    source->setDevice ({});
+    play();
+    send (pads, on (40));
+    play();
+    check (probe->down.size() == 1, "or all of them");
+    send (pads, off (40));
+    hold();
+    set (e, in, "channel", 3);
+    check (freed(), "another channel is chosen");
+    send (keyboard, on (60, 1));
+    send (keyboard, on (62, 3));
+    send (keyboard, Message::midiStart());
+    play();
+    check (probe->down == std::set<std::pair<int, int>> { { 2, 62 } } && probe->count (0xfa) == 1, "only that channel is heard, and transport");
+    set (e, in, "channel", 0);
+    play();
+    hold();
+    e.get (in)->bypassed = true;
+    check (freed(), "the input is muted");
+    send (keyboard, on (50));
+    play();
+    e.get (in)->bypassed = false;
+    play (2);
+    check (probe->silent(), "what was played meanwhile is not heard later");
+    {
+        // Breath, and pressure on single keys.
+        const auto last = [&] (int status, int first) { int v = -1; for (auto& h : probe->heard) if (h.a == status && h.b == first) v = h.c; return v; };
+        probe->heard.clear();
+        send (keyboard, on (60));
+        send (keyboard, Message::aftertouchChange (1, 60, 90));
+        send (keyboard, Message::controllerEvent (1, 2, 100));
+        send (keyboard, Message::controllerEvent (1, 1, 50));
+        play();
+        check (last (0xa0, 60) == 90 && last (0xb0, 2) == 100 && last (0xb0, 1) == 50, "pressure on one key, breath and the wheel");
+        set (e, filter, "touch", 0);
+        play();
+        check (last (0xa0, 60) == 0 && last (0xb0, 2) == 100 && probe->down.size() == 1, "aftertouch is switched off: the key has no pressure any more");
+        set (e, filter, "mod", 0);
+        play();
+        check (last (0xb0, 2) == 0 && last (0xb0, 1) == 0, "the same with breath and the wheel");
+        set (e, filter, "touch", 1);
+        set (e, filter, "mod", 1);
+        send (keyboard, off (60));
+        play();
+        check (probe->silent(), "the key is released");
+    }
+    hold();
+    set (e, filter, "notes", 0);
+    play();
+    check (probe->silent() && probe->controls[64] == 127, "notes are switched off: the pedal stays");
+    send (keyboard, on (50));
+    send (keyboard, off (60));
+    play();
+    check (probe->silent() && probe->count (0x90) == 0, "no more notes");
+    set (e, filter, "pedals", 0);
+    set (e, filter, "bend", 0);
+    play();
+    check (probe->controls[64] == 0, "pedals are switched off: no endless sustain");
+    probe->heard.clear();
+    send (keyboard, Message::controllerEvent (1, 64, 127));
+    send (keyboard, Message::controllerEvent (1, 20, 5));
+    send (keyboard, Message::allNotesOff (1));
+    play();
+    check (probe->heard.size() == 2 && probe->controls[64] == 0 && probe->controls[20] == 5, "only what is switched on passes, and \"all notes off\"");
+    e.get (filter)->bypassed = true;
+    send (keyboard, on (50));
+    play();
+    check (probe->down.size() == 1, "a filter that is off lets everything through");
+    e.get (filter)->bypassed = false;
+    play();
+    check (probe->silent(), "and lets go when it is on again");
+    for (auto* n : { "notes", "pedals", "bend" })
+        set (e, filter, n, 1);
+    play();
+
+    // Only what was switched off is stopped, each group by itself.
+    {
+        const std::pair<const char*, Message> samples[] = { { "notes", on (60) }, { "pedals", Message::controllerEvent (1, 67, 1) }, { "bend", Message::pitchWheel (1, 1) },
+            { "mod", Message::controllerEvent (1, 1, 1) }, { "touch", Message::channelPressureChange (1, 1) }, { "volume", Message::controllerEvent (1, 11, 1) },
+            { "sound", Message::controllerEvent (1, 74, 1) }, { "other", Message::controllerEvent (1, 80, 1) }, { "program", Message::programChange (1, 1) }, { "transport", Message::midiStop() } };
+        bool right = true;
+        for (auto& [name, own] : samples)
+        {
+            set (e, filter, name, 0);
+            play();
+            probe->heard.clear();
+            for (auto& [other, m] : samples)
+                send (keyboard, m);
+            play();
+            right = right && probe->heard.size() == std::size (samples) - 1
+                 && std::none_of (probe->heard.begin(), probe->heard.end(), [&, &mine = own] (auto& h) { return h.a == mine.getRawData()[0] && h.b == (mine.getRawDataSize() > 1 ? mine.getRawData()[1] : 0); });
+            set (e, filter, name, 1);
+            send (keyboard, off (60));
+            play();
+        }
+        check (right, "each switch stops its own group and nothing else");
+    }
+
+    hold();
+    e.disconnect ({ in, 0, filter, 0 });
+    check (freed(), "the cable before the filter is pulled out");
+    e.connect ({ in, 0, filter, 0 });
+    hold();
+    e.disconnect ({ filter, 0, probeId, 0 });
+    play (2);
+    check (probe->down.size() == 2, "this probe does nothing by itself");      // a plugin is told by its block, see below
+    e.connect ({ filter, 0, probeId, 0 });
+    send (keyboard, off (60));
+    send (keyboard, off (67, 3));
+    play();
+    check (probe->silent(), "connected again");
+    hold();
+    e.beginEdit (filter);
+    e.remove (in, true);
+    check (freed(), "the input is removed");
+    e.undo();
+    play();
+    check (e.get (in) != nullptr && e.getCables().size() == 5, "and comes back");
+    hold();
+    e.prepare (48000, 512, 2, 2);
+    e.prepare (48000, 1024, 2, 2);
+    check (freed(), "the audio device has changed");
+    hold();
+    for (int i = 0; i < 5000; ++i)
+        send (keyboard, Message::controllerEvent (1, 20, i & 127));
+    check (freed(), "too much at once");
+    {
+        // A filter that is removed from the chain.
+        hold();
+        e.beginEdit (filter);
+        e.remove (filter, true);
+        check (e.canConnect ({ in, 0, filter, 0 }) == false && e.getCables().size() == 4, "without the filter, the input plays the instrument");
+        probe->down.clear();
+        send (keyboard, on (72));
+        play();
+        check (probe->down.size() == 1, "and is heard");
+        send (keyboard, off (72));
+        play();
+        e.undo();
+        play();
+    }
+
+    // Several keyboards for one instrument, and one for several.
+    {
+        auto [second, other] = add();
+        const auto in2 = e.add ("midiin", {});
+        dynamic_cast<MidiInputProcessor*> (e.get (in2))->setDevice ("Pads");
+        source = dynamic_cast<MidiInputProcessor*> (e.get (in));
+        source->setDevice ("Keyboard");
+        e.connect ({ in2, 0, probeId, 0 });
+        e.connect ({ in, 0, second, 0 });
+        play();
+        probe->down.clear();
+        send (keyboard, on (60));
+        send (pads, on (36));
+        play();
+        check (probe->down.size() == 2 && other->down.size() == 1, "two inputs for one instrument, one input for two");
+        send (keyboard, off (60));
+        send (pads, off (36));
+        play();
+        check (probe->silent() && other->silent(), "and released");
+        e.remove (second, false);
+        e.remove (in2, false);
+    }
+
+    // State.
+    {
+        set (e, filter, "transport", 0);
+        set (e, in, "channel", 5);
+        const auto tree = e.save();
+        Engine copy (catalog);
+        check (copy.load (tree), "loads");
+        int cables = 0;
+        for (auto id : copy.getNodes())
+        {
+            if (auto* i = dynamic_cast<MidiInputProcessor*> (copy.get (id)))
+                check (i->getDevice() == "Keyboard" && i->param ("channel")->get() == 5.0f, "the device and the channel are stored");
+            if (copy.get (id)->kind == "midifilter")
+                check (! copy.get (id)->param ("transport")->on() && copy.get (id)->param ("notes")->on(), "the switches are stored");
+        }
+        for (auto& c : copy.getCables())
+            cables += copy.isMidi (c) ? 1 : 0;
+        check (cables == 1, "and the cables between blocks that exist here");
+        const auto pasted = copy.paste (e.copy (in), {});
+        check (dynamic_cast<MidiInputProcessor*> (copy.get (pasted))->getDevice() == "Keyboard", "copied with its device");
+    }
+
+    // A cable shows what runs through it.
+    {
+        set (e, in, "channel", 0);
+        play (8);
+        e.get (in)->outPeak = 0;
+        auto& outline = e.get (in)->outlines[0];
+        auto from = outline.position();
+        play (10);
+        float high = 0;
+        outline.read (from, [&] (float, float h) { high = juce::jmax (high, h); });
+        check (high == 0 && e.get (in)->outPeak == 0.0f, "nothing moves without MIDI");
+        send (keyboard, on (60));
+        play (2);
+        outline.read (from, [&] (float low, float h) { high = juce::jmax (high, h, -low); });
+        check (high > 0.4f && e.get (in)->outPeak > 0.4f && e.get (in)->lastMidi == 0x643c90u, "a key makes a pulse");
+        send (keyboard, off (60));
+        for (int i = 0; i < 50; ++i)
+            send (keyboard, Message::midiClock());
+        play (20);
+        e.get (in)->outPeak = 0;
+        play();
+        check (e.get (in)->outPeak == 0.0f && e.get (in)->lastMidi == 0x003c80u, "the clock doesn't");
+        for (int cc : { 0xfe, 0xf0 })
+            stream.add (keyboard, cc == 0xfe ? Message (cc) : Message::createSysExMessage ("abc", 3));
+        probe->heard.clear();
+        play();
+        check (probe->heard.empty(), "active sensing and system exclusive stay out");
+    }
+
+    {
+        // Programs from before instruments were listed know only effects.
+        const auto file = File::createTempFile (".xml");
+        file.replaceWithText ("<PLUGINS><KNOWNPLUGINS><PLUGIN name=\"Old\" format=\"VST3\" category=\"Fx\" manufacturer=\"A\" file=\"/gone.vst3\" uniqueId=\"1\" isInstrument=\"0\" numInputs=\"2\" numOutputs=\"2\"/>"
+                              "<PLUGIN name=\"Synth\" format=\"VST3\" category=\"Instrument\" manufacturer=\"A\" file=\"/gone2.vst3\" uniqueId=\"2\" isInstrument=\"1\" numInputs=\"0\" numOutputs=\"2\"/></KNOWNPLUGINS></PLUGINS>");
+        const PluginCatalog old (file);
+        check (old.mayLackInstruments() && old.getEffects().size() == 1 && old.getInstruments().size() == 1 && old.getInstruments()[0].name == "Synth", "effects and instruments are told apart, and an old list asks for a scan");
+        file.replaceWithText (file.loadFileAsString().replace ("<PLUGINS>", "<PLUGINS instruments=\"1\">"));
+        check (! PluginCatalog (file).mayLackInstruments() && ! catalog.mayLackInstruments(), "a new one doesn't");
+        file.deleteFile();
+    }
+
+   #if JUCE_MAC
+    // The synthesizer that every Mac has.
+    juce::OwnedArray<juce::PluginDescription> found;
+    PluginCatalog::scanHere ("AudioUnit", "AudioUnit:Synths/aumu,dls ,appl", found);
+    check (found.size() == 1 && found[0]->isInstrument, "finds Apple's synthesizer");
+    if (found.isEmpty())
+        return;
+    Engine s (catalog);
+    s.prepare (48000, 512, 2, 2);
+    const auto keys = s.add ("midiin", {}), synth = s.addPlugin (*found[0], {}), to = s.add ("output", {});
+    auto* block = dynamic_cast<PluginProcessor*> (s.get (synth));
+    check (block->getInstance() != nullptr && block->kind == "instrument" && block->numInPorts == 1 && block->isMidi (true, 0) && ! block->isMidi (false, 0), "loads it " + block->errorText());
+    if (block->getInstance() == nullptr)
+        return;
+    check (s.connect ({ keys, 0, synth, 0 }) && s.connect ({ synth, 0, to, 0 }), "connects it");
+    Audio nothing (2, 24000);
+    nothing.clear();
+    const auto sound = [&] { const auto r = run (s, nothing, 2, 512); return r.getMagnitude (0, 12000, 12000); };
+    const auto organ = [&] { send (keyboard, Message::programChange (1, 19)); send (keyboard, on (60)); return sound(); };      // it sounds as long as the key is down
+    check (sound() < 1e-5f, "silent at first");
+    check (organ() > 0.005f && sound() > 0.005f && sound() > 0.005f, "a key plays it");
+    const auto stops = [&] { for (int i = 0; i < 7; ++i) sound(); return sound() < 2e-4f; };      // it has a reverb
+    check (! stops(), "for as long as it is held");
+    send (keyboard, off (60));
+    check (stops(), "until it is released");
+    check (organ() > 0.005f, "again");
+    s.disconnect ({ keys, 0, synth, 0 });
+    check (stops(), "pulling out the cable stops it");
+    s.connect ({ keys, 0, synth, 0 });
+    check (organ() > 0.005f, "again");
+    s.beginEdit (keys);
+    s.remove (keys, true);
+    check (stops(), "so does removing the input");
+    s.undo();
+    check (organ() > 0.005f, "again");
+    block->getInstance()->suspendProcessing (true);
+    send (keyboard, off (60));
+    run (s, nothing, 2, 512);
+    block->getInstance()->suspendProcessing (false);
+    check (stops(), "a release that the plugin couldn't hear is made up for");
+    check (organ() > 0.005f, "again");
+    block->bypassed = true;
+    check (sound() < 1e-6f, "muted");
+    send (keyboard, off (60));
+    sound();
+    block->bypassed = false;
+    check (stops(), "a key that was released meanwhile stays silent");
+
+    const auto text = describeRig (s, to);
+    check (text.contains ("1. MIDI input: all devices, Channel all") && text.contains ("2. " + found[0]->name), "recordings name the keyboard and the instrument: " + text.replace ("\n", " | "));
+
+    Engine t (catalog);
+    check (t.load (s.save()) && t.getNodes().size() == 3 && t.getCables().size() == 2, "saved and loaded");
+    t.load (s.save(), false);
+    t.prepare (48000, 512, 2, 2);
+    for (auto id : t.getNodes())
+        if (auto* p = dynamic_cast<PluginProcessor*> (t.get (id)))
+        {
+            check (p->getInstance() == nullptr && p->kind == "instrument", "without plugins, its place is kept");
+            send (keyboard, on (60));
+            check (run (t, sine (2, 24000, 48000), 2, 512).getMagnitude (0, 0, 24000) == 0.0f, "and is silent");
+            check (t.reload (id) && t.getCables().size() == 2, "and it can be loaded later");
+            send (keyboard, Message::programChange (1, 19));
+            send (keyboard, on (62));
+            check (run (t, nothing, 2, 512).getMagnitude (0, 12000, 12000) > 0.005f, "and played");
+            break;
+        }
+   #endif
+}
+
 /** Plays the VST3 files named in NAMRIG_TEST_VST3 (separated by ':'), if any. */
 static void testVst3()
 {
@@ -3533,7 +4109,7 @@ int main (int argc, char** argv)
     const std::vector<std::pair<String, std::function<void()>>> suites {
         { "nam", testNam }, { "routing", testRouting }, { "state", testState }, { "drift", testDrift },
         { "fuzz", testFuzz }, { "library", testLibrary }, { "recorder", testRecorder }, { "looper", testLooper }, { "tracks", testTracks }, { "player", testPlayer }, { "plugins", testPlugins },
-        { "vst3", testVst3 } };
+        { "midi", testMidi }, { "vst3", testVst3 } };
 
     for (auto& [name, test] : suites)
     {

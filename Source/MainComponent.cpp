@@ -640,8 +640,9 @@ void MainComponent::syncMidi()
 {
     bool wanted = false;
     for (auto id : engine.getNodes())
-        wanted = wanted || LooperProcessor::isKind (engine.get (id)->kind);
-    midi.sync (wanted);
+        wanted = wanted || LooperProcessor::isKind (engine.get (id)->kind) || engine.get (id)->kind == "midiin";
+    if (midi.sync (wanted))
+        canvas.refreshNodes();      // they show the names
     LooperProcessor::roundTrip = juce::roundToInt (host.latencyMs() * engine.getSampleRate() / 1000);
 }
 

@@ -7,6 +7,7 @@ SpectrumProcessor::SpectrumProcessor() : RigProcessor ("spectrum", "Spectrum", 1
     addParam ("floor", "Floor", "dB", -120, -40, -90);
     addToggle ("freeze", "Freeze", false);
     addChoice ("colours", "Colours", { "like the app", "magma", "fire", "viridis", "ice", "rainbow", "grey" }, 0);     // of the spectrogram
+    addToggle ("ridges", "Ridges", false);
 }
 
 void SpectrumProcessor::render (juce::AudioBuffer<float>& b)

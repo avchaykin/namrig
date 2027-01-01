@@ -104,6 +104,7 @@ public:
     Engine& getEngine() { return engine; }
     AudioHost& getHost() { return host; }
     Library& getLibrary() { return library; }
+    PluginCatalog& getCatalog() { return catalog; }
     Canvas& getCanvas() { return canvas; }
     Sidebar& getSidebar() { return sidebar; }
     HelpLine& getHelp() { return help; }

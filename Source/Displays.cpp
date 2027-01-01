@@ -98,6 +98,7 @@ void SpectrumDisplay::update (SpectrumProcessor& p)
     view = juce::roundToInt (p.param ("view")->get());
     floor = p.param ("floor")->get();
     palette = juce::roundToInt (p.param ("colours")->get());
+    ridges = p.param ("ridges")->on();
     const auto position = p.position();
     if (! p.param ("freeze")->on() && position != seen)
     {
@@ -146,6 +147,7 @@ void SpectrumDisplay::chooseColours()
 void SpectrumDisplay::addRow()
 {
     newest = (newest + numRows - 1) % numRows;
+    rowInRidge = (rowInRidge + 1) % ridgeGap;
     auto* row = rows.data() + newest * columns;
     for (int x = 0; x < columns; ++x)
         row[x] = (juce::uint8) juce::roundToInt (255 * juce::jlimit (0.0f, 1.0f, 1 - now[(size_t) x] / floor));
@@ -166,6 +168,58 @@ void SpectrumDisplay::drawRows()
     for (int y = 0; y < numRows; ++y)
         for (int x = 0; x < columns; ++x)
             pixels.setPixelColour (x, y, colours[rows[(size_t) (y * columns + x)]]);
+}
+
+void SpectrumDisplay::drawRidges (juce::Graphics& g, Rectangle<int> area) const
+{
+    const juce::Graphics::ScopedSaveState saved (g);
+    g.reduceClipRegion (area);
+    const auto back = palette > 0 ? colours[0] : theme::paper();
+    g.setColour (back);
+    g.fillRect (area);
+
+    constexpr int step = 2;
+    const auto points = (size_t) (columns / step) + 1;
+    const auto summit = (float) juce::jmin (60, area.getHeight() * 3 / 10);
+    std::vector<float> level (points), smooth (points);
+
+    // From the back to the front. Each line hides what lies behind it. The newest one still grows while it moves.
+    for (int from = 0, to = rowInRidge + 1;; from = to, to += ridgeGap)
+    {
+        const auto base = (float) area.getY() + summit + (float) to;
+        if (to > numRows || base - summit > (float) area.getBottom())
+            break;
+        std::fill (level.begin(), level.end(), 0.0f);
+        for (int age = from; age < to; ++age)
+        {
+            const auto* row = rows.data() + (newest + age) % numRows * columns;
+            for (int x = 0; x < columns; ++x)
+                level[(size_t) (x / step)] = juce::jmax (level[(size_t) (x / step)], (float) row[x] / 255);
+        }
+        level.back() = level[points - 2];
+        for (size_t i = 0; i < points; ++i)
+        {
+            const auto at = [&] (int n) { return level[(size_t) juce::jlimit (0, (int) points - 1, (int) i + n)]; };
+            const auto v = (at (-1) + 2 * at (0) + at (1)) / 4;
+            smooth[i] = v * std::sqrt (v);      // what is loud stands out
+        }
+
+        juce::Path line;
+        line.startNewSubPath (0, base - summit * smooth[0]);
+        for (size_t i = 1; i < points; ++i)
+            line.lineTo ((float) ((int) i * step), base - summit * smooth[i]);
+        auto hill = line;
+        hill.lineTo ((float) ((int) points * step), base);
+        hill.lineTo (0, base);
+        hill.closeSubPath();
+        g.setColour (back);
+        g.fillPath (hill);
+        if (palette > 0)
+            g.setGradientFill ({ colours[255], 0, base - summit * 0.8f, colours[165], 0, base, false });
+        else
+            g.setColour (theme::signal());
+        g.strokePath (line, juce::PathStrokeType (theme::cable() * 0.8f));
+    }
 }
 
 float SpectrumDisplay::levelAt (double hz) const
@@ -196,7 +250,9 @@ void SpectrumDisplay::paint (juce::Graphics& g)
 
     g.setColour (theme::paper());
     g.fillRect (getLocalBounds());
-    if (! below.isEmpty())
+    if (! below.isEmpty() && ridges)
+        drawRidges (g, below);
+    else if (! below.isEmpty())
     {
         // From the newest row to the end of the picture, then from its beginning.
         g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
@@ -502,4 +558,60 @@ void LoopDisplay::mouseUp (const juce::MouseEvent& e)
     }
     else if (removing && slotAt (e.y) == slot && removeButton (e.y / trackHeight).contains (e.getPosition()) && onRemove)
         onRemove (slot);
+}
+
+//==============================================================================
+String MidiMonitor::describe (juce::uint32 m)
+{
+    const int status = (int) m & 0xf0, first = (int) (m >> 8) & 127, second = (int) (m >> 16) & 127;
+    const auto note = juce::MidiMessage::getMidiNoteName (first, true, true, 4);
+    switch (status)
+    {
+        case 0x80: return "note " + note + " off";
+        case 0x90: return "note " + note + (second > 0 ? "  force " + String (second) : String (" off"));
+        case 0xa0: return "press " + note + "  " + String (second);
+        case 0xb0: return "cc " + String (first) + "  " + String (second);
+        case 0xc0: return "program " + String (first + 1);
+        case 0xd0: return "press " + String (first);
+        case 0xe0: return "bend " + String (second * 128 + first - 8192);
+        default: break;
+    }
+    switch (m & 0xff)
+    {
+        case 0xf1: return "time code";
+        case 0xf2: return "song position";
+        case 0xf3: return "song " + String (first + 1);
+        case 0xfa: return "start";
+        case 0xfb: return "continue";
+        case 0xfc: return "stop";
+        default:   return m == 0 ? String() : "system";
+    }
+}
+
+void MidiMonitor::update (juce::uint32 message, bool active)
+{
+    if (message != shown || active != lit)
+    {
+        shown = message;
+        lit = active;
+        repaint();
+    }
+}
+
+void MidiMonitor::paint (juce::Graphics& g)
+{
+    const auto row = getLocalBounds();
+    g.setColour (theme::dim());
+    theme::text (g, "out", 0, row);
+    const auto x = theme::cell() * 5;
+    g.setColour (lit ? theme::signal() : theme::faint());
+    const auto square = Rectangle<float> (7, 7).withCentre ({ x + 4, (float) row.getCentreY() });
+    lit ? g.fillRect (square) : g.drawRect (square, theme::rule());
+    g.setColour (shown == 0 ? theme::dim() : theme::value());
+    theme::text (g, shown == 0 ? String ("nothing yet") : describe (shown), x + theme::cell() * 2, row);
+    if (const auto status = shown & 0xff; status >= 0x80 && status < 0xf0)
+    {
+        g.setColour (theme::dim());
+        theme::textRight (g, "ch " + String ((shown & 15) + 1), (float) getWidth(), row);
+    }
 }

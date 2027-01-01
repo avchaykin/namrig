@@ -27,6 +27,11 @@ private:
     void addRow();
     void drawRows();
     void chooseColours();
+    /** The spectrogram as mountains in the mist: a line for each third of a second. */
+    void drawRidges (juce::Graphics&, juce::Rectangle<int>) const;
+    static constexpr int ridgeGap = 9;          // rows, and pixels from one line to the next
+    bool ridges = false;
+    int rowInRidge = 0;                         // how many rows the newest line consists of, less one
 
     int view = 0, order = 0, pointer = -1;
     float floor = -90;
@@ -95,4 +100,19 @@ private:
     std::vector<Shape> tracks;
     int hovered = -1, pressed = -1;         // slots
     bool target = false, dragging = false, removing = false;
+};
+
+/** What a MIDI block sends: `out ■ note C#3  force 100        ch 1` */
+class MidiMonitor final : public juce::Component
+{
+public:
+    MidiMonitor() { setInterceptsMouseClicks (false, false); }
+    /** The last message (see RigProcessor::lastMidi), and whether it has just been sent. */
+    void update (juce::uint32 message, bool active);
+    void paint (juce::Graphics&) override;
+    static juce::String describe (juce::uint32 message);
+
+private:
+    juce::uint32 shown = 0;
+    bool lit = false;
 };

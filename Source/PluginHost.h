@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Processors.h"
+#include "Midi.h"
 
 /** The known VST3/AU plugins, and the means to scan for and create them.
 
@@ -14,8 +14,12 @@ public:
     ~PluginCatalog();
 
     std::vector<juce::PluginDescription> getEffects() const;
+    std::vector<juce::PluginDescription> getInstruments() const;
+    /** Plugins were found by a version that left some instruments out: a new scan would find more. */
+    bool mayLackInstruments() const { return ! instrumentsScanned && known.getNumTypes() > 0; }
     std::unique_ptr<juce::PluginDescription> find (const juce::String& identifier) const;
 
+    void add (const juce::PluginDescription& d) { known.addType (d); ++generation; }        // without a scan
     void startScan (bool everything);
     void cancelScan();
     bool isScanning() const         { return remaining > 0; }
@@ -38,6 +42,8 @@ public:
 private:
     void scanOne (const juce::String& format, const juce::String& identifier);
     void save();
+    std::vector<juce::PluginDescription> sorted (const std::function<bool (const juce::PluginDescription&)>&) const;
+    std::atomic<bool> instrumentsScanned { false };
 
     juce::File store;
     juce::AudioPluginFormatManager formats;
@@ -52,7 +58,8 @@ private:
 
 //==============================================================================
 /** Wraps a hosted plugin as a stereo block, whatever its own channel layout is.
-    Without an instance it passes audio through and keeps the saved state. */
+    Without an instance it passes audio through and keeps the saved state.
+    An instrument (kind "instrument" instead of "plugin") has a MIDI port instead of the input. */
 class PluginProcessor final : public RigProcessor,
                               private juce::AudioProcessorListener
 {
@@ -73,6 +80,7 @@ public:
 private:
     void prepare (double, int) override;
     void render (juce::AudioBuffer<float>&) override;
+    void handleMidi (juce::MidiBuffer&, int) override;
     bool runsWhileBypassed() const override { return true; }
     void chooseLayout();
     void audioProcessorParameterChanged (AudioProcessor*, int, float) override {}
@@ -85,4 +93,5 @@ private:
     int mainIns = 0, mainOuts = 0;
     juce::AudioBuffer<float> work;
     juce::MidiBuffer midi;
+    HeldMidi held, heldBefore;      // by the plugin: after and before the messages in `midi`
 };

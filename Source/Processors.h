@@ -148,18 +148,22 @@ private:
 //==============================================================================
 /** Base class of every block on the canvas.
 
-    A port carries a stereo pair: port p is channels 2p and 2p+1. The base class
+    A port carries a stereo pair: port p is channels 2p and 2p+1. A block that receives or
+    sends MIDI has one more port for it, the last one on that side. The base class
     does metering, click-free bypass (latency aligned) and state. */
 class RigProcessor : public juce::AudioProcessor
 {
 public:
     enum class Bypass { none, dry, mute };
 
+    /** The ports in these numbers are for sound. */
     RigProcessor (juce::String kindToUse, juce::String titleToUse, int inPorts, int outPorts, Bypass,
-                  int hiddenIns = 0, int hiddenOuts = 0);
+                  int hiddenIns = 0, int hiddenOuts = 0, bool receivesMidi = false, bool sendsMidi = false);
 
     const juce::String kind, title;
-    const int numInPorts, numOutPorts;
+    const bool midiIn, midiOut;
+    const int numInPorts, numOutPorts;          // all of them
+    bool isMidi (bool input, int port) const { return input ? midiIn && port == numInPorts - 1 : midiOut && port == numOutPorts - 1; }
     const Bypass bypassMode;
 
     std::atomic<bool> bypassed { false };
@@ -167,7 +171,10 @@ public:
     bool isOff() const noexcept { return bypassed.load (std::memory_order_relaxed) || groupBypassed.load (std::memory_order_relaxed); }
     std::atomic<float> inPeak { 0 }, outPeak { 0 };
     std::atomic<bool> latencyChanged { false };
-    std::vector<Outline> outlines;              // of what leaves each output port
+    std::vector<Outline> outlines;              // of what leaves each output port. MIDI has one, too: a pulse for each message
+    std::atomic<juce::uint32> lastMidi { 0 };   // what was sent last: up to three bytes, the first one is the lowest
+    /** Somebody who pressed keys is not connected any more: let go of them. */
+    void requestRelease() { letGo = true; }
 
     std::vector<std::unique_ptr<Param>> params;
     Param* param (juce::StringRef id) const;
@@ -190,8 +197,8 @@ public:
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) final;
     using AudioProcessor::processBlock;
     double getTailLengthSeconds() const override { return 0; }
-    bool acceptsMidi() const override  { return false; }
-    bool producesMidi() const override { return false; }
+    bool acceptsMidi() const override  { return midiIn; }
+    bool producesMidi() const override { return midiOut; }
     juce::AudioProcessorEditor* createEditor() override { return nullptr; }
     bool hasEditor() const override    { return false; }
     int getNumPrograms() override      { return 1; }
@@ -210,6 +217,9 @@ protected:
 
     virtual void prepare (double sampleRate, int maxBlock) { juce::ignoreUnused (sampleRate, maxBlock); }
     virtual void render (juce::AudioBuffer<float>&) = 0;
+    /** Before render(), for blocks that receive or send MIDI. What is in the buffer afterwards is sent. */
+    virtual void handleMidi (juce::MidiBuffer&, int samples) { juce::ignoreUnused (samples); }
+    bool takeRelease() noexcept { return letGo.exchange (false); }
     /** True for blocks with a tail: frozen while bypassed, they would replay old echoes later. */
     virtual bool runsWhileBypassed() const { return false; }
 
@@ -227,6 +237,9 @@ protected:
 
 private:
     static BusesProperties busesFor (int ins, int outs);
+    void showMidi (const juce::MidiBuffer&, int samples) noexcept;
+    std::atomic<bool> letGo { false };
+    float pulse = 0, pulseFade = 1;
 
     static constexpr int dryRingSize = 1 << 15;
     juce::AudioBuffer<float> dryRing, dry;

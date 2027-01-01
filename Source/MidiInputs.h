@@ -1,44 +1,88 @@
 #pragma once
 
 #include "Looper.h"
+#include "Midi.h"
 
 #include <juce_audio_devices/juce_audio_devices.h>
 
 /** Every connected MIDI device, while a block wants to hear them. */
-class MidiInputs final : private juce::MidiInputCallback
+class MidiInputs final
 {
 public:
-    /** Call about once a second: devices come and go. */
-    void sync (bool wanted)
+    /** Call about once a second: devices come and go. True if there are other ones now. */
+    bool sync (bool wanted)
     {
         const auto devices = wanted ? juce::MidiInput::getAvailableDevices() : juce::Array<juce::MidiDeviceInfo>();
-        if (devices == known && (int) open.size() == devices.size())
-            return;
+        // One that was away for a moment is in the list again, but the old connection to it is dead.
+        const bool lost = std::any_of (open.begin(), open.end(), [] (auto& p) { return p->gone.load(); });
+        if (! lost && devices == known && (int) open.size() == devices.size())
+            return false;
+        const auto before = names();
         known = devices;        // those that didn't open are tried again: another program may have had them
-        std::erase_if (open, [&] (auto& input) { return ! devices.contains (input->getDeviceInfo()); });
+        for (auto i = open.begin(); i != open.end();)
+        {
+            if (! (*i)->gone && devices.contains ((*i)->info))
+            {
+                ++i;
+                continue;
+            }
+            const auto number = (*i)->number;
+            i = open.erase (i);         // from now on, nothing more comes from it
+            MidiInputProcessor::stream.lost (number);
+        }
         for (auto& d : devices)
         {
-            if (std::any_of (open.begin(), open.end(), [&d] (auto& input) { return input->getDeviceInfo() == d; }))
+            if (std::any_of (open.begin(), open.end(), [&d] (auto& p) { return p->info == d; }))
                 continue;
-            if (auto input = juce::MidiInput::openDevice (d.identifier, this))
+            auto port = std::make_unique<Port>();
+            port->info = d;
+            port->label = labelFor (d.name, names());
+            port->number = MidiInputProcessor::stream.numberOf (port->label);
+            port->input = juce::MidiInput::openDevice (d.identifier, port.get());
+            if (port->input != nullptr)
             {
-                input->start();
-                open.push_back (std::move (input));
+                port->input->addDisconnectionListener (*port);
+                port->input->start();
+                open.push_back (std::move (port));
             }
         }
+        return names() != before;
     }
 
     juce::StringArray names() const
     {
         juce::StringArray result;
-        for (auto& input : open)
-            result.add (input->getName());
+        for (auto& p : open)
+            result.add (p->label);
         return result;
     }
 
+    /** Two keyboards of the same model have the same name. */
+    static juce::String labelFor (const juce::String& name, const juce::StringArray& taken)
+    {
+        auto label = name;
+        for (int i = 2; taken.contains (label); ++i)
+            label = name + " (" + juce::String (i) + ")";
+        return label;
+    }
+
 private:
-    void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m) override { LooperProcessor::midi.add (m); }
+    struct Port final : juce::MidiInputCallback, juce::ump::DisconnectionListener
+    {
+        void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m) override
+        {
+            LooperProcessor::midi.add (m);
+            MidiInputProcessor::stream.add (number, m);
+        }
+        void disconnected() override { gone = true; }
+
+        juce::MidiDeviceInfo info;
+        juce::String label;
+        int number = 0;
+        std::atomic<bool> gone { false };
+        std::unique_ptr<juce::MidiInput> input;     // the last one here: it goes first, and calls no more
+    };
 
     juce::Array<juce::MidiDeviceInfo> known;
-    std::vector<std::unique_ptr<juce::MidiInput>> open;
+    std::vector<std::unique_ptr<Port>> open;
 };

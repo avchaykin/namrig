@@ -136,8 +136,10 @@ private:
     NodeView* viewAt (juce::Point<int>) const;
     std::unique_ptr<RigProcessor> make (const juce::String& what);
     NodeID create (const juce::String& what, juce::Point<int> at) { return app.engine.add (make (what), at); }
-    static bool fitsBoard (const juce::String& what);
-    juce::PopupMenu effectMenu (std::vector<juce::String>& items, bool pedalsOnly, bool withDevices) const;
+    bool fitsBoard (const juce::String& what) const;
+    enum class Offer { everything, forBoards, forCables, forMidiCables };
+    juce::PopupMenu effectMenu (std::vector<juce::String>& items, Offer) const;
+    NodeID addMidiBlock (std::unique_ptr<RigProcessor>, juce::Point<int> middle);
     void makeRoom (NodeID, int widthBefore, int widthAfter, int height = 0);
     NodeID visible (NodeID) const;
     void pushDown (NodeID);
