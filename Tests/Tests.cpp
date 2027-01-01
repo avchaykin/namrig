@@ -1858,30 +1858,47 @@ static void testLoopMarks()
         check (r.l().hasUnsavedLoops(), "not with the layer");
     }
 
-    // Stopped before the bar is over, and begun again at once: everything starts from the beginning.
-    for (const int mode : { 0, 1, 2 })
-    {
-        L::roundTrip = 900;
-        LoopRig r;
-        juce::int64 pulse = -1;
-        r.player = [&pulse] (juce::int64 t) { return t == pulse + 900 ? 0.5f : 0.0f; };       // played in time with what is heard
-        set (r, "snap", 2);
-        tap (r, 0, L::record, bar * 4);
-        tap (r, 0, L::record, bar * 4);
-        set (r, "mode1", mode);
-        tap (r, 0, L::record, beat * 10.5);
-        tap (r, 0, L::play, beat * 0.3);
-        const auto start = r.time;
-        pulse = start + beat * 2;
-        tap (r, 0, L::record, beat * 3.9);
-        tap (r, 0, L::record, bar * 8);
-        juce::int64 found = -1;
-        for (auto t = start + bar * 4; t < start + bar * 8; ++t)
-            if (std::abs (r.heard[(size_t) t]) > 0.3f)
-                found = t - start - bar * 4;
-        check (found == beat * 2, "mode " + String (mode) + ": stopped and begun again, a note stays on its beat: " + String ((double) found / beat, 3));
-        L::roundTrip = 0;
-    }
+    // Stopped before the bar is over, and begun again at once: everything starts from the beginning,
+    // and what was still being recorded before doesn't get anything of it.
+    for (const int latency : { 0, 900 })
+        for (const int mode : { 0, 1, 2 })
+            for (const bool first : { false, true })            // the first recording is stopped, or a second one
+                for (const int way : { 0, 1, 2 })               // started by rec itself, with play, or with "play all"
+                {
+                    L::roundTrip = latency;
+                    LoopRig r;
+                    juce::int64 pulse = -1;
+                    r.player = [&pulse, latency] (juce::int64 t) { return t == pulse + latency ? 0.5f : 0.0f; };       // played in time with what is heard
+                    set (r, "snap", 2);
+                    int length = 12;
+                    if (! first)
+                    {
+                        tap (r, 0, L::record, bar * 4);
+                        tap (r, 0, L::record, bar * 4);
+                        length = 16;
+                    }
+                    set (r, "mode1", mode);
+                    tap (r, 0, L::record, beat * 10.5);
+                    tap (r, 0, L::play, beat * 0.3);
+                    auto start = r.time;
+                    if (way == 1)
+                        tap (r, 0, L::play, beat * 0.3);
+                    else if (way == 2)
+                    {
+                        r.l().press (L::stopAll);
+                        r.play (beat * 0.3);
+                    }
+                    pulse = start + beat;
+                    tap (r, 0, L::record, beat * 3.5);
+                    tap (r, 0, L::record, beat * length * 2 + bar);
+                    juce::StringArray found;
+                    for (auto t = start + beat * length; t < start + beat * length * 2; ++t)
+                        if (std::abs (r.heard[(size_t) t]) > 0.2f)
+                            found.add (String ((double) (t - start - beat * length) / beat, 3));
+                    check (found.joinIntoString (" ") == "1.000", "latency " + String (latency) + ", mode " + String (mode) + ", first " + String ((int) first) + ", way " + String (way)
+                                                                     + ": begun again, a note is there once, on its beat: " + found.joinIntoString (" "));
+                }
+    L::roundTrip = 0;
 
     // A longer track comes to a first recording: one time line for both.
     {

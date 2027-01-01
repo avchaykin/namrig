@@ -686,9 +686,14 @@ void Canvas::makeRoomForLists()
 void Canvas::makeRoomForSquares()
 {
     sync();
+    constexpr auto more = (NodeView::squarePitch - NodeView::portPitch) * (SwitchProcessor::positions - 1);
+    std::multimap<int, NodeID> fromTop;
     for (auto id : app.engine.getNodes())
         if (dynamic_cast<SwitchProcessor*> (app.engine.get (id)) != nullptr && app.engine.isCollapsed (id))
-            keepMiddle (id, view (id)->getHeight() - (NodeView::squarePitch - NodeView::portPitch) * (SwitchProcessor::positions - 1));
+            if (const auto y = app.engine.getPosition (id).y; (y + view (id)->getHeight() / 2) % grid != 0)     // or it has its place already
+                fromTop.insert ({ y, id });
+    for (auto& [y, id] : fromTop)
+        keepMiddle (id, view (id)->getHeight() - more);
 }
 
 void Canvas::toggleVertical (NodeID board)

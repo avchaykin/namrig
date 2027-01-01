@@ -143,6 +143,7 @@ private:
     void pressRecord (int channel, juce::int64 now);
     void pressPlay (int channel, juce::int64 now);
     void playAll (juce::int64 now);
+    void moveStart (Track&, juce::int64 shift, juce::int64 now);
     void halt (int channel, juce::int64 now);
     void finish (Track&, juce::int64 now);
     struct End { juce::int64 played, length; };

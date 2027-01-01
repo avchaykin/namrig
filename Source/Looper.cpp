@@ -843,6 +843,29 @@ void LooperProcessor::finish (Track& t, int64 now)
     ++t.version;
 }
 
+/** A loop begins at another time. What is still being written to it was heard at the old one, so it ends here. */
+void LooperProcessor::moveStart (Track& t, int64 shift, int64 now)
+{
+    t.start += shift;
+    if (shift == 0)
+        return;
+    for (int i = 0; i < t.numSessions; ++i)
+    {
+        auto& s = t.sessions[(size_t) i];
+        const auto here = juce::jmax (s.head, now - s.latency);
+        if (s.open)
+            continue;
+        if (s.dubs)
+            s.to = juce::jmin (s.to, here + s.fadeOut);
+        else if (here < s.last)
+        {
+            s.last = here;          // and silence behind it
+            s.to = juce::jmin (s.end, here + fade);
+            s.fadeOut = (int) (s.to - here);
+        }
+    }
+}
+
 void LooperProcessor::pressRecord (int channel, int64 now)
 {
     auto& l = *loops;
@@ -859,20 +882,15 @@ void LooperProcessor::pressRecord (int channel, int64 now)
     const auto heard = now - latency;
     if (auto* below = lowest (channel))
     {
-        const auto start = below->start;
         if (! sounds (channel))
             pressPlay (channel, now);
-        // Started again from the beginning? Then what has not ended yet belongs to another time.
-        const bool restarted = below->start != start;
         const auto& s = below->sessions[0];
-        const bool closes = ! restarted && below->isNew() && heard < s.last;       // the next one begins right behind it
+        const bool closes = below->isNew() && heard < s.last;       // the next one begins right behind it
         if (modeOf (channel) != Mode::overtrack)
         {
             auto from = closes ? s.last : recent (nearest (heard), now);
             auto& last = below->sessions[(size_t) juce::jmax (0, below->numSessions - 1)];
-            if (below->numSessions > 0 && last.dubs && restarted)
-                last.to = juce::jmin (last.to, juce::jmax (last.head, heard) + last.fadeOut);      // no longer than it was heard
-            else if (below->numSessions > 0 && last.dubs && last.to > from)
+            if (below->numSessions > 0 && last.dubs && last.to > from && wrap (last.base - below->start, below->length) == 0)
             {
                 // The layer before goes on until the beat. A second one would be there twice until then.
                 if (last.head <= last.to - last.fadeOut && last.replaces == (modeOf (channel) == Mode::overwrite))
@@ -909,7 +927,7 @@ void LooperProcessor::pressRecord (int channel, int64 now)
         {
             // The beat can't be heard, so it begins now. The loops stay aligned to each other.
             for (auto& other : l.track)
-                other.start += heard - l.origin;
+                moveStart (other, heard - l.origin, now);
             l.origin = heard;
             clickStart = now;
         }
@@ -949,13 +967,13 @@ void LooperProcessor::pressPlay (int channel, int64 now)
     {
         // Everything is silent: begin with the beginning. The loops stay aligned to each other.
         for (auto& t : l.track)
-            t.start += shift;
+            moveStart (t, shift, now);
         l.origin += shift;
     }
     else if (unit() == 0)
         for (auto& t : l.track)
             if (t.channel == channel)
-                t.start += shift;
+                moveStart (t, shift, now);
     for (auto& t : l.track)
         if (t.channel == channel && t.isLoop())
         {
@@ -976,7 +994,7 @@ void LooperProcessor::playAll (int64 now)
             shift = shift.value_or (now - beginningOf (l, i));
     for (auto& t : l.track)
     {
-        t.start += shift.value_or (0);
+        moveStart (t, shift.value_or (0), now);
         if (t.isLoop())
         {
             t.playing = true;

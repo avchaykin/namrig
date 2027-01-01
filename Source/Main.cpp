@@ -1177,6 +1177,11 @@ private:
                     covered = covered || (other != id && findView (m, other)->getBounds().intersects (findView (m, id)->getBounds().reduced (NodeView::overhang, 0)));
             }
         check (! covered, "and what was below it makes room");
+        rig = e.save();
+        rig.setProperty ("version", 4, nullptr);        // from a build in which they were tall already
+        const auto place = [&] { for (auto id : e.getNodes()) if (e.get (id)->kind == "switchout") return e.getPosition (id); return juce::Point<int>(); };
+        const auto tall = place();
+        check (m.loadRig (*rig.createXml(), true, {}) && place() == tall, "one that has its place already stays there");
         return failures;
     }
 
