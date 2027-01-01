@@ -49,6 +49,33 @@ private:
     juce::TextButton done { "done" }, controlPanel { "driver settings" };
 };
 
+/** The line at the bottom: what is under the mouse, or a message, or how to begin. Long texts need more
+    rows, which lie over what is above for that time. */
+class HelpLine final : public juce::Component
+{
+public:
+    HelpLine() { setInterceptsMouseClicks (false, false); }
+    static constexpr int height = 26, rowHeight = 16;
+    /** At the bottom of this area. */
+    void place (juce::Rectangle<int> window);
+    void say (const juce::String&);
+    void setCpu (const juce::String&);
+    /** What the component tells about itself. The mouse stays visible, however long that is. */
+    void point (juce::Component*, juce::Point<int> mouse);
+    void tick();
+    juce::String text() const { return rows.joinIntoString (" "); }
+    void paint (juce::Graphics&) override;
+
+private:
+    void update();
+    juce::Rectangle<int> window;
+    juce::String message, tip, cpu;
+    juce::StringArray rows;
+    juce::Component::SafePointer<juce::Component> pointed, pointedBefore;      // now, and when the message came
+    int messageTicks = 0, mouseY = 0;
+    bool tells = false;             // a tip or a message
+};
+
 class MainComponent final : public juce::Component,
                             public juce::DragAndDropContainer,
                             public juce::MenuBarModel,
@@ -78,8 +105,9 @@ public:
     Library& getLibrary() { return library; }
     Canvas& getCanvas() { return canvas; }
     Sidebar& getSidebar() { return sidebar; }
+    HelpLine& getHelp() { return help; }
     void showSettings();
-    void say (const juce::String&);
+    void say (const juce::String& s) { help.say (s); }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -124,14 +152,13 @@ private:
     Canvas canvas;
     Sidebar sidebar;
     SettingsPanel panel;
-    juce::TooltipWindow tooltips { this, 500 };
+    HelpLine help;
     juce::TextButton rigButton, undoButton { "undo" }, redoButton { "redo" }, muteButton { "mute" }, audioButton, settingsButton { "settings" };
     juce::Label tempo;
     std::map<juce::uint32, std::unique_ptr<EditorWindow>> editors;
     std::unique_ptr<juce::FileChooser> chooser;
 
     bool dirty = false, live = false;
-    int ticks = 0, saveIn = 0, messageTicks = 0, safeIn = 0;
+    int ticks = 0, saveIn = 0, safeIn = 0;
     int libraryGeneration = 0;
-    juce::String message, cpu;
 };

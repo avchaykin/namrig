@@ -128,7 +128,6 @@ void ThemeLook::refresh()
     setColour (juce::ListBox::outlineColourId, clear);
     setColour (juce::PopupMenu::backgroundColourId, paper());
     setColour (juce::PopupMenu::textColourId, ink());
-    setColour (juce::TooltipWindow::textColourId, ink());
     setColour (juce::TextButton::textColourOffId, ink());
     setColour (juce::TextButton::textColourOnId, paper());
 }
@@ -281,27 +280,6 @@ void ThemeLook::drawTextEditorOutline (Graphics& g, int w, int h, juce::TextEdit
 {
     g.setColour (e.hasKeyboardFocus (true) ? ink() : faint());
     frame (g, { w, h });
-}
-
-void ThemeLook::drawTooltip (Graphics& g, const String& s, int w, int h)
-{
-    g.fillAll (paper());
-    g.setColour (line());
-    g.drawRect (0.0f, 0.0f, (float) w, (float) h, rule());
-    g.setColour (ink());
-    const auto lines = juce::StringArray::fromLines (s);
-    for (int i = 0; i < lines.size(); ++i)
-        text (g, lines[i], 8, { 0, 5 + i * 16, w, 16 });
-}
-
-Rectangle<int> ThemeLook::getTooltipBounds (const String& s, juce::Point<int> at, Rectangle<int> parent)
-{
-    const auto lines = juce::StringArray::fromLines (s);
-    int longest = 0;
-    for (auto& l : lines)
-        longest = juce::jmax (longest, l.length());
-    const auto w = juce::roundToInt (cell() * (float) longest) + 17, h = lines.size() * 16 + 10;
-    return Rectangle<int> (at.x + 14, at.y + 16, w, h).constrainedWithin (parent);
 }
 
 juce::Slider::SliderLayout ThemeLook::getSliderLayout (juce::Slider& s)

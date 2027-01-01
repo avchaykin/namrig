@@ -1277,6 +1277,105 @@ private:
         return nullptr;
     }
 
+    /** The line at the bottom. */
+    static int helpTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "help: " << what << std::endl;
+        };
+        auto& help = m.getHelp();
+        const auto size = m.getBounds();
+        m.newRig (0);
+        m.getCanvas().addItem ("block:looper");
+        auto& looper = *findView (m, m.getCanvas().getSelectedNode());
+        for (int i = 0; i < 400; ++i)
+            help.tick();
+        help.point (nullptr, {});
+        const auto keys = help.text();
+        check (keys.startsWith ("drag ") && help.getHeight() == HelpLine::height && help.getBottom() == m.getHeight(), "how to begin: " + keys);
+        bool hits = false;
+        help.getInterceptsMouseClicks (hits, hits);
+        check (! hits, "clicks go through it");
+
+        auto& all = *buttonOf (looper, "Stop or play all loops");
+        help.point (&all, { 600, 300 });
+        check (help.text() == all.getTooltip() && help.getHeight() == HelpLine::height, "a button: " + help.text());
+        help.point (&m.getCanvas(), { 600, 300 });
+        check (help.text() == keys, "nothing under the mouse: how to begin");
+
+        // Every control of every block and of the window, in the smallest window: all of the text can be read.
+        for (const auto width : { 980, 1440 })
+        {
+            m.setSize (width, 560);
+            int looked = 0, longest = 0;
+            juce::StringArray cut;
+            const std::function<void (juce::Component&)> look = [&] (juce::Component& c)
+            {
+                if (auto* client = dynamic_cast<juce::TooltipClient*> (&c); client != nullptr && client->getTooltip().isNotEmpty())
+                {
+                    help.point (&c, { 600, 200 });
+                    ++looked;
+                    longest = juce::jmax (longest, help.getHeight());
+                    if (help.text() != client->getTooltip().replace ("\n", theme::utf (" · ")))
+                        cut.add (client->getTooltip());
+                }
+                for (auto* child : c.getChildren())
+                    look (*child);
+            };
+            for (auto& [kind, title] : Engine::builtInKinds())
+                m.getEngine().add (kind, { 50, 50 });
+            m.getCanvas().sync();
+            m.getCanvas().refreshNodes();
+            look (m);
+            check (looked > 100 && cut.isEmpty() && longest <= HelpLine::height + HelpLine::rowHeight * 3, juce::String (width) + " wide: " + juce::String (looked) + " texts, up to " + juce::String (longest) + " high. " + cut.joinIntoString (" | "));
+        }
+
+        // A long one never hides what it is about.
+        m.setSize (980, 560);
+        auto& mode = *boxIn (*findView (m, looper.id), "Mode 1");
+        for (const int y : { 200, 490, 515, 530, 550 })
+        {
+            help.point (&mode, { 600, y });
+            check (help.getY() > y || help.getHeight() == HelpLine::height, "mouse at " + juce::String (y) + ": the line begins at " + juce::String (help.getY()));
+        }
+
+        // Messages come first, until the mouse goes somewhere else.
+        help.point (&all, { 600, 300 });
+        m.say ("Saved");
+        for (int i = 0; i < 200; ++i)
+            help.tick();
+        check (help.text() == "Saved", "a message stays while the mouse does");
+        help.point (&mode, { 600, 300 });
+        help.tick();
+        check (help.text().startsWith ("Recording again"), "and makes room when it moves on");
+        m.say ("Saved");
+        help.point (&all, { 600, 300 });
+        for (int i = 0; i < 60; ++i)
+            help.tick();
+        check (help.text() == "Saved", "but not at once");
+        help.point (nullptr, {});
+        for (int i = 0; i < 360; ++i)
+            help.tick();
+        check (help.text() == keys, "after a while, it goes");
+        {
+            auto gone = std::make_unique<juce::TextButton>();
+            gone->setTooltip ("gone");
+            help.point (gone.get(), {});
+            gone.reset();
+            m.say ("x");
+            help.point (nullptr, {});
+            for (int i = 0; i < 400; ++i)
+                help.tick();
+            check (help.text() == keys, "the component may go");
+        }
+        m.setBounds (size);
+        m.newRig (0);
+        return failures;
+    }
+
     /** The looper, the spectrum and the list of recordings, with their controls. */
     static int blocksTest (MainComponent& m)
     {
@@ -2452,6 +2551,7 @@ private:
                 m.getCanvas().showAll();
             }
         }
+        failures += helpTest (m);
         failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + portTest (m) + recorderTest (m) + blocksTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
         std::cout << failures << " failed" << std::endl;
         setApplicationReturnValue (failures > 0 ? 1 : 0);

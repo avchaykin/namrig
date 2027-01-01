@@ -226,6 +226,8 @@ Synthwave, Sunset, Neon, and the light version of Cyberpunk:
 ![Neon](docs/images/neon.png)
 ![Cyberpunk light](docs/images/cyberpunk-light.png)
 
+- **What does this do?** Point at a button, a slider or a block: the line at the bottom of the window explains it.
+
 ## Get low latency
 
 - Use **one device** for input and output, and the smallest buffer that plays without crackling. The latency is shown at the top.

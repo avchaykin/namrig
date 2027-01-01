@@ -97,8 +97,6 @@ public:
     int getDefaultScrollbarWidth() override { return 9; }
     void fillTextEditorBackground (juce::Graphics&, int, int, juce::TextEditor&) override;
     void drawTextEditorOutline (juce::Graphics&, int, int, juce::TextEditor&) override;
-    void drawTooltip (juce::Graphics&, const juce::String&, int, int) override;
-    juce::Rectangle<int> getTooltipBounds (const juce::String&, juce::Point<int>, juce::Rectangle<int>) override;
     juce::Slider::SliderLayout getSliderLayout (juce::Slider&) override;
 };
 

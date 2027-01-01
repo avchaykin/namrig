@@ -963,7 +963,7 @@ void NodeView::buildLooper()
         auto* play = button (L::actionOf (i, L::play), "Play loop");
         auto* clear = button (L::actionOf (i, L::clear), "Clear loop");
         auto& mode = choice (("mode" + n).toRawUTF8());
-        mode.setTooltip ("Recording again in this channel...\noverdub: adds to its lowest track\noverwrite: replaces that part of it\novertrack: makes a new track that plays along");
+        mode.setTooltip ("Recording again in this channel\noverdub: adds to its lowest track\noverwrite: replaces that part of it\novertrack: makes a new track that plays along");
         Row row { {}, {}, 0 };
         if (select != nullptr)
             row.items.push_back ({ select, 34 });

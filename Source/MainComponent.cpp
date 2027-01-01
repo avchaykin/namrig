@@ -17,7 +17,7 @@ static String shortcut (const String& mac)
 }
 
 static constexpr float lineWidths[] = { 1, 1.5f, 2, 2.5f, 3, 4 };      // in the menu
-static constexpr int barHeight = 44, statusHeight = 26, sidebarWidth = 280;
+static constexpr int barHeight = 44, sidebarWidth = 280;
 
 //==============================================================================
 /** The window of a hosted plugin. */
@@ -397,6 +397,8 @@ MainComponent::MainComponent (const File& dataFolder)
     };
     addAndMakeVisible (tempo);
     addChildComponent (panel);
+    addAndMakeVisible (help);
+    help.setAlwaysOnTop (true);
 
     library.setFolders (juce::StringArray::fromLines (settings->getValue ("folders")));
     engine.muted = settings->getBoolValue ("muted", true);      // the first start is silent
@@ -772,12 +774,104 @@ void MainComponent::refreshPanel()
         panel.refresh (viewOptions());
 }
 
-void MainComponent::say (const String& s)
+//==============================================================================
+static constexpr int messageTime = 30 * 12, messageAlone = 30 * 3;      // ticks
+
+void HelpLine::place (juce::Rectangle<int> area)
+{
+    window = area;
+    update();
+}
+
+void HelpLine::say (const String& s)
 {
     message = s;
-    messageTicks = 30 * 12;
-    repaint (getLocalBounds().removeFromBottom (statusHeight));
+    messageTicks = messageTime;
+    pointedBefore = pointed;
+    update();
 }
+
+void HelpLine::setCpu (const String& s)
+{
+    if (std::exchange (cpu, s) != s)
+    {
+        update();
+        repaint();
+    }
+}
+
+void HelpLine::point (juce::Component* c, juce::Point<int> mouse)
+{
+    auto* client = c == nullptr || c->isCurrentlyBlockedByAnotherModalComponent() ? nullptr : dynamic_cast<juce::TooltipClient*> (c);
+    const auto now = client != nullptr ? client->getTooltip().trim() : String();
+    const bool same = now == tip && c == pointed.getComponent() && mouse.y == mouseY;
+    pointed = c;
+    tip = now;
+    mouseY = mouse.y;
+    if (! same)
+        update();
+}
+
+void HelpLine::tick()
+{
+    if (messageTicks == 0)
+        return;
+    --messageTicks;
+    // The mouse is usually still on the button that has led to the message.
+    if (messageTicks == 0 || (messageTicks < messageTime - messageAlone && tip.isNotEmpty() && pointed != pointedBefore))
+    {
+        message.clear();
+        messageTicks = 0;
+        update();
+    }
+}
+
+void HelpLine::update()
+{
+    const auto before = rows;
+    const bool told = tells;
+    tells = message.isNotEmpty() || tip.isNotEmpty();
+    const auto room = juce::jmax (20, (int) ((float) (window.getWidth() - 40) / theme::cell()) - cpu.length());
+    const auto words = juce::StringArray::fromTokens (message.isNotEmpty() ? message : tip.isNotEmpty() ? tip.replace ("\n", utf (" · "))
+                                                          : utf ("drag ○ to connect · double-click a model to load it · right-click a cable to insert"), " ", {});
+    rows.clearQuick();
+    String row;
+    for (auto& word : words)
+        if (row.isNotEmpty() && row.length() + 1 + word.length() > room)
+            rows.add (std::exchange (row, word));
+        else
+            row << (row.isEmpty() ? "" : " ") << word;
+    rows.add (row);
+
+    // A row less hides less: what the mouse points at must be seen.
+    const auto most = ! tells ? 1 : message.isNotEmpty() ? 3 : juce::jlimit (1, 4, 1 + (window.getBottom() - height - mouseY - 8) / rowHeight);
+    if (rows.size() > most)
+    {
+        rows.set (most - 1, theme::shorten (rows[most - 1] + " " + rows[most], room));
+        rows.removeRange (most, rows.size());
+    }
+    for (auto& r : rows)
+        r = theme::shorten (r, room);
+
+    setBounds (window.withTop (window.getBottom() - height - (rows.size() - 1) * rowHeight));
+    if (rows != before || tells != told)
+        repaint();
+}
+
+void HelpLine::paint (juce::Graphics& g)
+{
+    g.fillAll (theme::paper());
+    g.setColour (theme::line());
+    theme::fill (g, 0, 0, (float) getWidth(), theme::rule());
+    const auto last = getLocalBounds().removeFromBottom (height).withTrimmedTop (1);
+    g.setColour (theme::ink());
+    theme::textRight (g, cpu, (float) getWidth() - 14, last);
+    g.setColour (tells ? theme::ink() : theme::dim());
+    for (int i = 0; i < rows.size(); ++i)
+        theme::text (g, rows[i], 14, last.translated (0, (i - rows.size() + 1) * rowHeight));
+}
+
+//==============================================================================
 
 void MainComponent::setBentCables (bool bent)
 {
@@ -852,11 +946,10 @@ void MainComponent::timerCallback()
         updateBar();
     }
 
-    if (messageTicks > 0 && --messageTicks == 0)
-    {
-        message.clear();
-        repaint (getLocalBounds().removeFromBottom (statusHeight));
-    }
+    const auto mouse = juce::Desktop::getInstance().getMainMouseSource();
+    auto* under = mouse.isTouch() || ! juce::Process::isForegroundProcess() ? nullptr : mouse.getComponentUnderMouse();
+    help.point (isParentOf (under) ? under : nullptr, getLocalPoint (nullptr, mouse.getScreenPosition()).roundToInt());
+    help.tick();
     if (live && saveIn > 0 && --saveIn == 0)
         saveSession();
     if (safeIn > 0 && --safeIn == 0)
@@ -893,12 +986,7 @@ void MainComponent::updateBar()
     }
 
     const auto load = juce::jlimit (0, 100, juce::roundToInt (host.cpuUsage() * 100));
-    const auto next = "cpu " + theme::repeat ("█", (load + 5) / 10) + theme::repeat ("·", 10 - (load + 5) / 10) + String (load).paddedLeft (' ', 4) + "%";
-    if (next != cpu)
-    {
-        cpu = next;
-        repaint (getLocalBounds().removeFromBottom (statusHeight));
-    }
+    help.setCpu ("cpu " + theme::repeat ("█", (load + 5) / 10) + theme::repeat ("·", 10 - (load + 5) / 10) + String (load).paddedLeft (' ', 4) + "%");
 }
 
 void MainComponent::paint (juce::Graphics& g)
@@ -906,25 +994,16 @@ void MainComponent::paint (juce::Graphics& g)
     g.fillAll (theme::paper());
     g.setColour (theme::line());
     theme::fill (g, 0, (float) barHeight - theme::rule(), (float) getWidth(), theme::rule());
-    theme::fill (g, 0, (float) (getHeight() - statusHeight), (float) getWidth(), theme::rule());
     g.setColour (theme::title());
     theme::text (g, "NAMRIG", 14, { 0, 0, 100, barHeight }, 14, true);
-
-    const auto line = getLocalBounds().removeFromBottom (statusHeight).withTrimmedTop (1);
-    g.setColour (theme::ink());
-    theme::textRight (g, cpu, (float) getWidth() - 14, line);
-    const auto room = (int) ((float) (getWidth() - 40) / theme::cell()) - cpu.length();
-    g.setColour (message.isEmpty() ? theme::dim() : theme::ink());
-    theme::text (g, theme::shorten (message.isNotEmpty() ? message
-                                                         : utf ("drag ○ to connect · double-click a model to load it · right-click a cable to insert"), room),
-                 14, line);
 }
 
 void MainComponent::resized()
 {
     auto area = getLocalBounds();
     auto bar = area.removeFromTop (barHeight).reduced (0, 9).withTrimmedBottom (1);
-    area.removeFromBottom (statusHeight);
+    help.place (area);
+    area.removeFromBottom (HelpLine::height);
     sidebar.setBounds (area.removeFromLeft (sidebarWidth));
     canvas.setBounds (area);
 
