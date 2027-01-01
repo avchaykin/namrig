@@ -26,7 +26,7 @@ private:
     void analyse (const SpectrumProcessor&);
     void addRow();
     void drawRows();
-    juce::Colour colourFor (float level) const;
+    void chooseColours();
 
     int view = 0, order = 0, pointer = -1;
     float floor = -90;
@@ -40,21 +40,57 @@ private:
     // The spectrogram is a ring of rows: the picture is never moved.
     juce::Image picture;
     std::vector<juce::uint8> rows;
-    int columns = 0, numRows = 0, newest = 0, drawnScheme = -1;
+    int columns = 0, numRows = 0, newest = 0;
+    std::array<juce::Colour, 256> colours;      // of the spectrogram, from silence to the loudest
+    int palette = 0, drawnPalette = -1, drawnScheme = -1;
 };
 
-/** One loop: its waveform, what is playing now, and its length. */
-class LoopDisplay final : public juce::Component
+/** The tracks of one channel of a looper, one below the other: their waveforms, what is playing
+    now, and their lengths. While recording, bars and beats. Tracks can be dragged and removed. */
+class LoopDisplay final : public juce::Component,
+                          public juce::SettableTooltipClient
 {
 public:
-    explicit LoopDisplay (int trackToShow) : track (trackToShow) { setInterceptsMouseClicks (false, false); }
+    explicit LoopDisplay (int channelToShow) : channel (channelToShow) {}
+    static constexpr int trackHeight = 28;
+    const int channel;
+
     void update (const LooperProcessor&);
+    int wantedHeight() const { return juce::jmax (1, (int) tracks.size()) * trackHeight; }
+    juce::String text (int track = 0) const { return track < (int) tracks.size() ? tracks[(size_t) track].label : "empty"; }
+    int slotAt (int y) const { return juce::isPositiveAndBelow (y / trackHeight, (int) tracks.size()) ? tracks[(size_t) (y / trackHeight)].now.slot : -1; }
+    juce::Rectangle<int> boxOf (int track) const;
+    juce::Rectangle<int> removeButton (int track) const { return boundsOf (track).removeFromRight (16); }
+    /** A track would be dropped here. */
+    void setTarget (bool shouldBe) { if (std::exchange (target, shouldBe) != shouldBe) repaint(); }
+
+    std::function<void (int slot)> onRemove;
+    std::function<void (int slot, const juce::MouseEvent&)> onDrag, onDrop;
+    std::function<void (const juce::MouseEvent&)> onOther;          // not for a track
+
     void paint (juce::Graphics&) override;
-    juce::String text() const { return label; }
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hover (-1); }
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    bool hitTest (int, int y) override { return slotAt (y) >= 0; }
 
 private:
-    const int track;
-    std::vector<float> bars;
-    LooperProcessor::Shown shown { LooperProcessor::State::empty, 0, 0, 0 };
-    juce::String label;
+    static constexpr int barWidth = 3;
+    struct Shape
+    {
+        LooperProcessor::Picture now {};
+        std::vector<float> bars;            // -1: nothing there yet
+        juce::String label;
+        bool records() const;
+    };
+    juce::Rectangle<int> boundsOf (int track) const { return getLocalBounds().withHeight (trackHeight).translated (0, track * trackHeight).withTrimmedBottom (2); }
+    int numBars() const { return juce::jmax (1, (getWidth() - 88) / barWidth); }
+    void drawTrack (juce::Graphics&, int index) const;
+    void hover (int slot);
+
+    std::vector<Shape> tracks;
+    int hovered = -1, pressed = -1;         // slots
+    bool target = false, dragging = false, removing = false;
 };

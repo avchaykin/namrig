@@ -629,7 +629,7 @@ void MainComponent::syncMidi()
 {
     bool wanted = false;
     for (auto id : engine.getNodes())
-        wanted = wanted || engine.get (id)->kind == "looper";
+        wanted = wanted || LooperProcessor::isKind (engine.get (id)->kind);
     midi.sync (wanted);
     LooperProcessor::roundTrip = juce::roundToInt (host.latencyMs() * engine.getSampleRate() / 1000);
 }
@@ -951,7 +951,7 @@ bool MainComponent::keyPressed (const KeyPress& k)
     const auto cmd = ModifierKeys::commandModifier, shift = ModifierKeys::shiftModifier;
     const std::pair<KeyPress, int> keys[] = {
         { { 'n', cmd, 0 }, newLinear }, { { 'o', cmd, 0 }, open }, { { 's', cmd, 0 }, save }, { { 's', cmd | shift, 0 }, saveAs },
-        { { 'z', cmd, 0 }, undo }, { { 'z', cmd | shift, 0 }, redo }, { KeyPress (KeyPress::deleteKey), remove }, { KeyPress (KeyPress::backspaceKey), remove },
+        { { 'z', cmd, 0 }, undo }, { { 'z', cmd | shift, 0 }, redo }, { { 'x', cmd, 0 }, cut }, { { 'c', cmd, 0 }, copy }, { { 'v', cmd, 0 }, paste }, { KeyPress (KeyPress::deleteKey), remove }, { KeyPress (KeyPress::backspaceKey), remove },
         { { 'l', cmd, 0 }, arrange }, { { '0', cmd, 0 }, showAll }, { { 'i', cmd, 0 }, invert }, { { 'b', cmd, 0 }, canvas.hasBentCables() ? straightCables : bentCables }, { { ',', cmd, 0 }, preferences } };
 
     for (auto& [key, command] : keys)
@@ -1020,6 +1020,10 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const String&)
         item (m, undo, "Undo", "cmd Z", engine.canUndo());
         item (m, redo, "Redo", "shift cmd Z", engine.canRedo());
         m.addSeparator();
+        const bool block = canvas.getSelectedNode() != NodeID();
+        item (m, cut, "Cut", "cmd X", block);
+        item (m, copy, "Copy", "cmd C", block);
+        item (m, paste, "Paste", "cmd V", canvas.canPaste());
         item (m, remove, "Remove selection", "del", canvas.hasSelection());
     }
     else
@@ -1095,8 +1099,11 @@ void MainComponent::run (int command)
             break;
         case save:      saveRig (false); break;
         case saveAs:    saveRig (true); break;
-        case undo:      engine.undo(); edited(); break;
-        case redo:      engine.redo(); edited(); break;
+        case undo:      engine.undo(); canvas.positionsRestored(); edited(); break;
+        case redo:      engine.redo(); canvas.positionsRestored(); edited(); break;
+        case cut:       canvas.cutSelection(); break;
+        case copy:      canvas.copySelection(); break;
+        case paste:     canvas.paste(); break;
         case remove:    canvas.deleteSelection(); break;
         case arrange:   canvas.arrange(); break;
         case showAll:   canvas.showAll(); break;

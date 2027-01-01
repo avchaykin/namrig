@@ -174,7 +174,7 @@ target_compile_definitions(NamRigTests PRIVATE ${COMMON_DEFS}
 target_link_libraries(NamRigTests PRIVATE namcore_objs mp3lame ${COMMON_LIBS})
 
 enable_testing()
-foreach(suite IN ITEMS nam routing state drift fuzz library recorder looper player plugins)
+foreach(suite IN ITEMS nam routing state drift fuzz library recorder looper tracks player plugins)
     add_test(NAME ${suite} COMMAND NamRigTests ${suite})
 endforeach()
 

@@ -91,7 +91,7 @@ public:
 
 private:
     struct EditorWindow;
-    enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, remove, arrange, showAll,
+    enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, cut, copy, paste, remove, arrange, showAll,
                    invert, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstWidth = 40, firstAmplitude = 50, firstScheme = 60, firstRecent = 100 };
 
     void timerCallback() override;

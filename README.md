@@ -123,34 +123,51 @@ MP3s have 256 kbit/s. If a recording is too loud for an MP3, all of it is made s
 
 ## Play along with yourself: the looper
 
-![A looper with three loops that play and one that is being recorded](docs/images/looper.png)
+![A looper: three tracks in the first channel, one in the next two, and a recording in the last](docs/images/looper.png)
 
-A **Looper** (in `blocks`) has four loops. Usually it goes behind the amplifier, before the output.
+A **Looper** (in `blocks`) has one, two or four channels: `Looper 1ch`, `2ch` and `4ch`. Usually it goes behind the
+amplifier, before the output.
 
 1. Press `rec` and play. Press `end`: the loop plays from now on.
-2. Press `dub` to play on top of it, and `end` when you are done. Or record the next loop.
-3. `stop` and `clear` are for one loop, `stop all` is for all of them.
+2. Press `dub` to play on top of it, and `end` when you are done. Or record in the next channel.
+3. `stop` and `clear` are for one channel, `stop all` is for all of them.
 
-- **Add or replace?** `overdub` adds what you play to the loop. Click it to change it to `overwrite`, which replaces that part of the loop.
+- **Record again in the same channel:** the menu at the right says what happens.
+  - `overdub` adds what you play to the loop, and `overwrite` replaces that part of it. Both use the lowest track of the channel.
+  - `overtrack` makes a new track with a waveform of its own. All tracks of a channel play together. If you play longer
+    than the loop, the new track becomes two or more rounds long; where you played nothing, it is silent.
+- **Move a track:** drag its waveform to another channel, where it goes on in time, with the level and the output of that
+  channel. Drag it within its channel to bring it to the bottom. `×` removes it. There is room for 16 tracks.
+- **See where you are:** while you record, lines show the bars and ticks the beats, and `bar 2.3` means bar 2, beat 3.
+- **See where it will end:** with `snap`, two small triangles mark the beat where the recording stops if you press `end` now.
+  What is dark behind them will be cut off. After you press `end`, `end 3.1` means: it goes on until bar 3, beat 1.
+- **Compare channels:** as soon as two channels are used, coloured stripes lie behind the waveforms, one for each bar.
+  The same colour sounds at the same time in all channels. If the first loop doesn't consist of whole beats, a stripe is a quarter of it.
+- **Choose where your guitar is heard:** click the number of a channel. What you play goes live through the output of
+  that channel. With `live`, you can switch this off, or let each input go through its own channel.
 - **Stay on the beat:** set `snap` to beats or bars. Recordings then begin and end at the nearest beat. If you press
   too late, what was played after the beat is cut off; if you press too early, the recording goes on until the beat.
   A recording is at least one beat or bar long.
-- **Play to a click:** set the tempo at the top, and choose one under `click`. The slider next to it sets how loud it is.
+- **Play to a click:** set the tempo at the top, and turn on the click with the button next to `snap`. Below it you choose
+  when it starts, and how loud it is.
   With a click, loops are always whole beats long, even if `snap` is off.
   - `from first rec`: beat 1 is the moment you press `rec`. The click stops and starts again with the loops.
   - `always`: the click is there before you record, and recordings join its beat. Set `snap`, too, so that they begin on it.
 - **Another tempo?** The tempo of loops can't change afterwards. Clear all of them to use another one.
 - **Hear the click only in your headphones:** connect port `C` to another Output block.
-- **Separate inputs and outputs:** each loop has its own ports, `1` to `4`. A port without a cable uses the one above it,
-  so one cable on each side is enough for all loops.
-- **Doubled sound?** If your guitar already reaches the output another way, switch off `Hear input`.
+- **Separate inputs and outputs:** each channel has its own ports. A port without a cable uses the one above it,
+  so one cable on each side is enough for all channels.
+- **Doubled sound?** If your guitar already reaches the output another way, set `live` to `off`.
 - **Keep the loops:** `save wav` writes them to the folder of your recordings. They are not part of the rig file, and are
   gone when you close NamRig; it asks before that. A layer can't be undone, so save before you try something.
 
 What you play is placed where you heard it, so the latency of your devices doesn't shift it. A loop can last five minutes.
 
 **With your feet:** connect a MIDI pedal board, and press `midi` in the block. Click a button, such as `rec`, then press the pedal.
-Click it twice to remove the pedal. Press `midi` again to finish. Notes, controllers and program changes of all connected
+Click it twice to remove the pedal. Press `midi` again to finish.
+With two or four channels, a few pedals are enough for all of them: `selected rec`, `selected stop` and `selected clear` work in the
+channel that is selected at that moment, and `next channel` selects the next one. These appear at the bottom after you press `midi`. The click button can have a pedal, too.
+ Notes, controllers and program changes of all connected
 MIDI devices work, and the rig remembers them.
 
 ## See your sound
@@ -161,21 +178,33 @@ A **Spectrum** block (in `blocks`) shows the sound that passes through it, from 
 
 - **Spectrum** is this moment. The thin line stays at the peaks for a while.
 - **Spectrogram** is the last seconds, with the newest at the top: the brighter (or darker, in light colours), the louder.
+- **Colours of the spectrogram:** choose them next to `Floor`: those of the app, magma, fire, viridis, ice, rainbow or grey.
 - **Read a frequency:** point at it. Otherwise the loudest one is shown, with the name of its note.
 - `fast` follows quick notes, `fine pitch` tells low notes apart. `Freeze` stops the picture, `Floor` sets the softest sound that is shown.
 
 Put one before and one behind an amplifier to see what it adds.
 
+## Volume, mute, and one signal to many places
+
+![One amplifier, a node, and two volume blocks, one of them muted](docs/images/node.png)
+
+- **Volume** (in `blocks`) makes the signal louder or softer. Its button `mute` cuts it off. It also works as a pedal on a pedalboard.
+- **Node** is a small circle that copies its input to any number of cables. Drag from its right side to each destination.
+  Drag its middle to move it, and press delete to remove it.
+
 ## Keep a large rig clear
 
 ![The same rig with some blocks made small, black on white](docs/images/compact.png)
 
-- **Make a block small:** double-click its title. Only its name and ports remain.
+- **Make a block small:** double-click its title. Only its name and ports remain. A small switch keeps its four buttons, as squares beside the ports.
+- **Copy a block:** `cmd C` and `cmd V`, or the menu of the right mouse button. The copy has the same settings, and a pedalboard
+  brings its pedals. With a pedalboard or a pedal selected, a copied effect goes onto the board. You can also paste into another rig.
+  Cables and recorded loops are not copied.
 - **Move around:** scroll to zoom, drag the background to move. The canvas has no edges.
 - **Tidy up:** `cmd L` arranges the blocks, `cmd 0` shows everything.
 - **On a standard (not Retina) display:** the `lines` slider in `settings` makes lines thicker, and icons and ports larger. Try 2 px.
-- **Change the colours:** `settings` > `colours` has white on black, Monokai, Twilight, Dracula, Nord and Gruvbox, and a light
-  version of each. `cmd I` switches between dark and light.
+- **Change the colours:** `settings` > `colours` has white on black, Monokai, Twilight, Dracula, Nord, Gruvbox and Tokyo Night, the vivid
+  Synthwave, Cyberpunk, Neon, Sunset and Jungle, and a light version of each. `cmd I` switches between dark and light.
 - **Change the cables:** `cmd B` for straight or bent ones. Sound can travel along the cables
   as [waves or circles](#cables).
 
@@ -189,6 +218,13 @@ Monokai, Twilight and Dracula, then the light versions of Monokai, Dracula and G
 ![Monokai light](docs/images/monokai-light.png)
 ![Dracula light](docs/images/dracula-light.png)
 ![Gruvbox light](docs/images/gruvbox-light.png)
+
+Synthwave, Sunset, Neon, and the light version of Cyberpunk:
+
+![Synthwave](docs/images/synthwave.png)
+![Sunset](docs/images/sunset.png)
+![Neon](docs/images/neon.png)
+![Cyberpunk light](docs/images/cyberpunk-light.png)
 
 ## Get low latency
 
@@ -206,12 +242,14 @@ Monokai, Twilight and Dracula, then the light versions of Monokai, Dracula and G
 | NAM | Plays a `.nam` capture |
 | Cab | Loads a `.wav` impulse response, with low and high cut |
 | Noise gate | Silences hum between notes |
+| Volume | Changes the level, or mutes |
 | Plugin | A VST3 effect, or an Audio Unit on macOS |
 | Pedalboard | Any number of effects in one block |
+| Node | Copies one signal to any number of cables |
 | Split, Mix | Divide the signal into two paths, and join paths |
 | Input switch, Output switch | Choose one of four paths |
 | Recorder | Records, and saves as MP3 |
-| Looper | Four loops, with a click and MIDI control |
+| Looper | One, two or four channels with loops, with a click and MIDI control |
 | Spectrum | Shows the frequencies in the sound |
 
 ### Cables
@@ -242,6 +280,7 @@ A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides 
 | `M` | mute |
 | `1`-`4`, `5`-`8`, `A`-`D`, ... | switches |
 | `cmd Z`, `shift cmd Z` | undo, redo |
+| `cmd X`, `cmd C`, `cmd V` | cut, copy, paste the selected block |
 | `cmd N`, `cmd O`, `cmd S` | new, open, save |
 | `cmd L`, `cmd 0` | arrange, show everything |
 | `cmd B`, `cmd I` | straight or bent cables, dark or light colours |

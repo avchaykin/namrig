@@ -276,9 +276,37 @@ private:
                     if (auto* l = dynamic_cast<LooperProcessor*> (m.getEngine().get (id)))
                         looper = l;
                 if (looper != nullptr)
+                {
                     looper->param ("snap")->value = 1.0f;
-                // Three loops of different lengths, and one that is being recorded.
-                static constexpr std::pair<int, int> presses[] = { { 40, 0 }, { 228, 0 }, { 275, 1 }, { 463, 1 }, { 510, 2 }, { 604, 2 }, { 720, 3 } };
+                    looper->param ("mode1")->value = 2.0f;
+                    looper->param ("clicking")->value = 1.0f;
+                    looper->param ("click")->value = -40.0f;
+                    looper->press (LooperProcessor::selects (1));
+                }
+                if (args.contains ("--node"))
+                {
+                    // One amplifier, heard through two outputs, with different levels.
+                    auto& e = m.getEngine();
+                    const auto amp = e.getNodes()[1], out = e.getNodes()[2];
+                    m.getCanvas().select (amp);
+                    m.getCanvas().addItem ("block:node");
+                    const auto node = m.getCanvas().getSelectedNode();
+                    m.getCanvas().addItem ("block:volume");
+                    const auto volume = m.getCanvas().getSelectedNode();
+                    e.get (volume)->param ("level")->value = -8.0f;
+                    const auto second = e.add ("output", e.getPosition (out) + juce::Point<int> (0, 240)), muted = e.add ("volume", e.getPosition (volume) + juce::Point<int> (0, 240));
+                    e.get (muted)->param ("mute")->value = 1.0f;
+                    e.connect ({ node, 0, muted, 0 });
+                    e.connect ({ muted, 0, second, 0 });
+                    m.getCanvas().sync();
+                    m.getCanvas().arrange();
+                    m.getCanvas().showAll();
+                }
+                for (auto id : m.getEngine().getNodes())
+                    if (auto* p = m.getEngine().get (id); p->kind == "spectrum" && args.contains ("--colours"))
+                        p->param ("colours")->value = args[args.indexOf ("--colours") + 1].getFloatValue();
+                // A channel with three tracks, two with one, and one that is being recorded.
+                static constexpr std::pair<int, int> presses[] = { { 40, 0 }, { 228, 0 }, { 275, 0 }, { 369, 0 }, { 463, 0 }, { 557, 0 }, { 227, 1 }, { 603, 1 }, { 604, 2 }, { 698, 2 }, { 603, 3 } };
                 const bool melody = looper != nullptr || args.contains ("--spectrum");
                 const int numBlocks = melody ? 800 : 240;
                 juce::AudioBuffer<float> in (2, 512), out (2, 512);
@@ -293,6 +321,7 @@ private:
                     {
                         m.getCanvas().tick (start + block / blocks);
                         m.getCanvas().frame (start + block / blocks);
+                        m.getEngine().tick();
                     }
                     for (int i = 0; i < 512; ++i)
                         for (int c = 0; c < 2; ++c)
@@ -1209,6 +1238,14 @@ private:
         return nullptr;
     }
 
+    static juce::ComboBox* boxIn (NodeView& v, const juce::String& title)
+    {
+        for (auto* c : v.getChildren())
+            if (auto* b = dynamic_cast<juce::ComboBox*> (c); b != nullptr && b->getTitle() == title)
+                return b;
+        return nullptr;
+    }
+
     /** The looper, the spectrum and the list of recordings, with their controls. */
     static int blocksTest (MainComponent& m)
     {
@@ -1300,6 +1337,25 @@ private:
                     bright += image.getPixelAt (x, y).getBrightness() > 0.6f && image.getPixelAt (x + 60, y).getBrightness() < 0.3f ? 1 : 0;
                 check (view == 1 ? bright < 10 : bright == 30, "view " + juce::String (view) + ": " + juce::String (bright) + " of 30 rows show the tone");
             }
+            e.get (id)->param ("freeze")->value = 1.0f;
+            std::set<juce::uint32> different;
+            const auto normal = picture();
+            for (int colours = 1; colours <= 6; ++colours)
+            {
+                e.get (id)->param ("colours")->value = (float) colours;
+                play (1440, 200);
+                const auto image = picture();
+                const auto x = image.getWidth() / 3;
+                const auto tone = image.getPixelAt (x, 140), quiet = image.getPixelAt (x + 60, 140);
+                different.insert (tone.getARGB());
+                check (tone != quiet && std::abs (tone.getPerceivedBrightness() - quiet.getPerceivedBrightness()) > 0.2f && image.getPixelAt (x, 250) == tone,
+                       e.get (id)->param ("colours")->choices[colours] + ": the tone is " + tone.toDisplayString (false) + ", the rest " + quiet.toDisplayString (false));
+            }
+            check (different.size() == 6, "six different colours, also of what is frozen");
+            e.get (id)->param ("colours")->value = 0.0f;
+            play (1440, 200);
+            check (picture().getPixelAt (picture().getWidth() / 3, 140) == normal.getPixelAt (normal.getWidth() / 3, 140), "and back");
+            e.get (id)->param ("freeze")->value = 0.0f;
             m.setScheme (theme::blackOnWhite);
             play (1440, 200);
             check (picture().getPixelAt (picture().getWidth() / 3, 140).getBrightness() < 0.4f, "changes its colours");
@@ -1321,6 +1377,71 @@ private:
             check (findView (m, id)->card().getWidth() == NodeView::collapsedWidth && ! display->isVisible(), "collapsed");
             canvas.toggleCollapsed (id);
             check (findView (m, id)->card().getWidth() == NodeView::cardWidthOf ("spectrum") && display->isVisible(), "and back");
+        }
+        {
+            // A node is a circle: its sides are for cables, its middle moves it.
+            const auto id = add ("node");
+            auto& v = *findView (m, id);
+            bool empty = true;
+            for (auto* c : v.getChildren())
+                empty = empty && ! c->isVisible();
+            check (empty && v.card().getWidth() == NodeView::nodeSize && v.getHeight() == NodeView::nodeSize, "node: a circle without controls");
+            const auto c = v.card();
+            check (v.portAt ({ c.getX() + 3, c.getCentreY() }, true) == 0 && v.portAt ({ c.getRight() - 3, c.getCentreY() }, false) == 0
+                     && v.portAt (c.getCentre(), true) < 0 && v.portAt (c.getCentre(), false) < 0, "node: an input, an output, and a place to move it");
+            const auto cables = e.getCables().size();
+            const auto other = e.add ("output", e.getPosition (id) + juce::Point<int> (200, 300));
+            canvas.sync();
+            canvas.startCable (id, false, 0);
+            canvas.moveCable (findView (m, other)->portPosition (true, 0));
+            canvas.finishCable (findView (m, other)->portPosition (true, 0));
+            check (e.getCables().size() == cables + 1, "node: a second cable from the same circle");
+            canvas.toggleCollapsed (id);
+            check (! e.isCollapsed (id) && v.getHeight() == NodeView::nodeSize, "node: stays as it is");
+        }
+        {
+            const auto id = add ("volume");
+            auto& v = *findView (m, id);
+            auto& mute = *buttonOf (v, "Mute");
+            e.get (id)->param ("level")->value = -6.0f;
+            mute.onClick();
+            check (e.get (id)->param ("mute")->on() && mute.getToggleState() && mute.getButtonText() == "muted" && e.canUndo(), "volume: muted");
+            e.undo();
+            canvas.sync();
+            check (! e.get (id)->param ("mute")->on() && ! mute.getToggleState() && mute.getButtonText() == "mute", "volume: undo lets it through again");
+
+            // Copied with the keyboard.
+            const auto key = [&] (char c) { return m.keyPressed (juce::KeyPress (c, juce::ModifierKeys::commandModifier, 0)); };
+            const auto count = [&] { return e.getNodes().size(); };
+            const auto before = count();
+            canvas.select (id);
+            key ('c');
+            key ('v');
+            const auto copy = canvas.getSelectedNode();
+            check (count() == before + 1 && copy != id && e.get (copy)->kind == "volume" && std::abs (e.get (copy)->param ("level")->get() + 6) < 0.01f
+                     && ! findView (m, copy)->getBounds().intersects (v.getBounds()) && e.getPosition (copy).x == e.getPosition (id).x, "a copy below the original");
+            key ('v');
+            check (count() == before + 2 && ! findView (m, canvas.getSelectedNode())->getBounds().intersects (findView (m, copy)->getBounds()), "and another one");
+            key ('z');
+            check (count() == before + 1, "undone");
+            canvas.select (copy);
+            key ('x');
+            check (count() == before && e.get (copy) == nullptr, "cut");
+            const auto board = e.add ("board", { 0, 900 });
+            canvas.sync();
+            canvas.select (board);
+            key ('v');
+            key ('v');
+            check (e.getPedals (board).size() == 2 && e.get (e.getPedals (board)[1])->kind == "volume", "onto the board that is selected");
+            canvas.select (board);
+            key ('c');
+            key ('v');
+            check (canvas.getSelectedNode() != board && e.getPedals (canvas.getSelectedNode()).size() == 2, "a board with its pedals");
+            canvas.select (e.getPedals (board)[0]);
+            key ('c');
+            m.newRig (0);
+            key ('v');
+            check (e.getNodes().size() == 4 && e.get (canvas.getSelectedNode())->kind == "volume", "into another rig");
         }
         for (const char* kind : { "spectrum", "looper", "gate" })
         {
@@ -1345,7 +1466,8 @@ private:
             LooperProcessor::roundTrip = 0;
             const auto state = [&] (int track) { return l.show (track).state; };
             using State = LooperProcessor::State;
-            auto &rec = *buttonOf (v, "Record loop"), &stop = *buttonOf (v, "Play loop"), &clear = *buttonOf (v, "Clear loop"), &mode = *buttonOf (v, "Overdub or overwrite");
+            auto &rec = *buttonOf (v, "Record loop"), &stop = *buttonOf (v, "Play loop"), &clear = *buttonOf (v, "Clear loop");
+            auto& mode = *boxIn (v, "Mode 1");
             auto& all = *buttonOf (v, "Stop or play all loops");
             play (4800, 110);
             check (rec.getButtonText() == "rec" && ! stop.isEnabled() && ! clear.isEnabled() && ! all.isEnabled(), "an empty looper");
@@ -1355,16 +1477,16 @@ private:
             rec.onClick();
             play (4800, 110);
             check (state (0) == State::playing && rec.getButtonText() == "dub" && stop.getButtonText() == "stop" && all.getButtonText() == "stop all" && m.getEngine().getNodes().size() == 4, "plays");
-            mode.onClick();
+            mode.setSelectedItemIndex (1, juce::sendNotificationSync);
             play (1440, 110);
-            check (rec.getButtonText() == "over" && mode.getButtonText() == "overwrite" && e.canUndo(), "overwrites from now on");
+            check (rec.getButtonText() == "over" && e.canUndo(), "overwrites from now on");
             e.undo();
             play (1440, 110);
             check (rec.getButtonText() == "dub" && state (0) == State::playing, "undo changes the option, not the loop");
             l.setKey (LooperProcessor::stopAll, 2 << 16 | 1 << 8 | 90);
             play (14400, 110);
             check (all.getTooltip() == "Stops all loops (MIDI cc90)", "tooltip: " + all.getTooltip());
-            mode.onClick();
+            mode.setSelectedItemIndex (2, juce::sendNotificationSync);
             e.undo();
             check (MidiFeed::nameOf (l.keyFor (LooperProcessor::stopAll)) == "cc90", "undo leaves the pedals alone");
             l.setKey (LooperProcessor::stopAll, -1);
@@ -1417,6 +1539,160 @@ private:
             m.whenLoopsAreSafe ([&] { asked = false; });
             check (! asked, "without loops, nothing is asked when closing");
             LooperProcessor::roundTrip = 0;
+        }
+        {
+            // Channels with several tracks.
+            m.newRig (0);
+            const auto id = add ("looper2");
+            auto& v = *findView (m, id);
+            auto& l = *dynamic_cast<LooperProcessor*> (e.get (id));
+            using L = LooperProcessor;
+            LooperProcessor::roundTrip = 0;
+            const auto run = [&] (int samples) { play (samples, 110); canvas.tick (Canvas::now()); e.tick(); };
+            std::vector<LoopDisplay*> displays;
+            for (auto* c : v.getChildren())
+                if (auto* d = dynamic_cast<LoopDisplay*> (c))
+                    displays.push_back (d);
+            check (displays.size() == 2 && buttonOf (v, "Record loop", 2) == nullptr && v.getWidth() == NodeView::cardWidthOf ("looper") + NodeView::overhang * 2, "a looper with two channels");
+
+            // Something below it, which must make room.
+            const auto below = e.add ("gate", e.getPosition (id) + juce::Point<int> (0, v.getHeight() + 12));
+            canvas.sync();
+            const auto height = v.getHeight();
+            const auto place = e.getPosition (below).y;
+            auto* rec = buttonOf (v, "Record loop");
+            const auto recAt = rec->getBounds();
+            boxIn (v, "Mode 1")->setSelectedItemIndex (2, juce::sendNotificationSync);
+            rec->onClick();
+            run (24000);
+            check (displays[0]->text() == "bar 1.2" || displays[0]->text() == "bar 1.1", "shows bar and beat: " + displays[0]->text());
+            run (24000 * 4);
+            check (displays[0]->text().startsWith ("bar 2."), "and the next bar: " + displays[0]->text());
+            rec->onClick();
+            run (4800);
+            check (rec->getButtonText() == "rec" && rec->getTooltip() == "Records another track", "overtrack");
+            rec->onClick();
+            run (24000);
+            rec->onClick();
+            run (9600);
+            check (l.tracksOf (0).size() == 2 && displays[0]->getHeight() == LoopDisplay::trackHeight * 2 && v.getHeight() == height + LoopDisplay::trackHeight, "one waveform for each track");
+            check (rec->getBounds() == recAt, "the buttons of the channel stay where they are");
+            check (e.getPosition (below).y > place && ! findView (m, below)->getBounds().intersects (v.getBounds()), "what is below makes room");
+
+            // Dragged like a user would.
+            const auto mouse = [] (juce::Component& c, juce::Point<int> p, juce::Point<int> from)
+            {
+                const auto now = juce::Time::getCurrentTime();
+                return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), p.toFloat(), juce::ModifierKeys::leftButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &c, &c, now, from.toFloat(), now, 1, p != from);
+            };
+            const auto drag = [&] (LoopDisplay& from, int track, juce::Point<int> to)
+            {
+                const auto at = from.boxOf (track).getCentre();
+                from.mouseDown (mouse (from, at, at));
+                from.mouseDrag (mouse (from, to, at));
+                const bool shown = v.getNumChildComponents() > 0 && dynamic_cast<juce::ImageComponent*> (v.getChildComponent (v.getNumChildComponents() - 1)) != nullptr;
+                from.mouseUp (mouse (from, to, at));
+                run (4800);
+                return shown;
+            };
+            const auto slot = l.tracksOf (0)[1].slot;
+            check (drag (*displays[0], 1, displays[0]->getLocalPoint (displays[1], displays[1]->getLocalBounds().getCentre())), "the track follows the pointer");
+            check (l.tracksOf (0).size() == 1 && l.tracksOf (1).size() == 1 && l.tracksOf (1)[0].slot == slot && v.getHeight() == height, "dragged to channel 2");
+            drag (*displays[1], 0, { 2000, 20 });
+            check (l.tracksOf (1).size() == 1, "dropped elsewhere, it stays");
+            drag (*displays[1], 0, displays[1]->getLocalPoint (rec, juce::Point<int> (5, 5)));
+            check (l.tracksOf (0).size() == 2 && l.tracksOf (1).empty(), "dropped on the buttons of channel 1");
+            drag (*displays[0], 0, displays[0]->boxOf (1).getCentre());
+            check (l.tracksOf (0)[1].slot != slot, "to the bottom");
+            const auto cross = displays[0]->removeButton (0).getCentre();
+            displays[0]->mouseDown (mouse (*displays[0], cross, cross));
+            displays[0]->mouseUp (mouse (*displays[0], cross, cross));
+            run (4800);
+            check (l.tracksOf (0).size() == 1 && l.tracksOf (0)[0].slot != slot, "removed with its button");
+
+            // From a channel with two tracks to one with one: the block keeps its height, but not its rows.
+            for (const int channel : { 0, 1 })
+            {
+                auto& b = *buttonOf (v, "Record loop", channel);
+                b.onClick();
+                run (24000);
+                b.onClick();
+                run (9600);
+            }
+            const auto sameHeight = v.getHeight();
+            check (displays[0]->getHeight() == LoopDisplay::trackHeight * 2 && displays[1]->getHeight() == LoopDisplay::trackHeight, "two tracks and one");
+            {
+                // Two pixels on a small canvas are not a drag, and neither is a drop on the same track.
+                const auto order = l.tracksOf (0)[0].slot;
+                const auto at = displays[0]->boxOf (0).getCentre();
+                drag (*displays[0], 0, at + juce::Point<int> (20, 5));
+                check (l.tracksOf (0)[0].slot == order, "dropped where it was, it stays");
+            }
+            drag (*displays[0], 0, displays[0]->getLocalPoint (displays[1], displays[1]->getLocalBounds().getCentre()));
+            check (v.getHeight() == sameHeight && displays[0]->getHeight() == LoopDisplay::trackHeight && displays[1]->getHeight() == LoopDisplay::trackHeight * 2, "one and two, and both are shown");
+            {
+                // Undo restores places, but the looper is still high.
+                e.beginEdit();
+                e.setPosition (below, { e.getPosition (below).x, v.getY() + height - 20 });
+                e.beginEdit();
+                l.param ("snap")->value = 1.0f;
+                e.undo();
+                canvas.positionsRestored();
+                run (480);
+                check (! findView (m, below)->getBounds().intersects (v.getBounds()), "after undo, nothing is covered");
+                l.param ("snap")->value = 0.0f;
+            }
+            const auto last = l.tracksOf (1)[1].slot;
+            l.removeTrack (last);
+            run (4800);
+
+            auto& clicking = *buttonOf (v, "Click on or off");
+            check (clicking.getButtonText() == "click off" && ! clicking.getToggleState(), "the click is off");
+            clicking.onClick();
+            run (480);
+            check (clicking.getButtonText() == "click on" && clicking.getToggleState() && l.clicks(), "the click is on");
+            e.undo();
+            run (480);
+            check (! l.clicks() && clicking.getButtonText() == "click off", "undo turns it off");
+
+            auto *one = buttonOf (v, "Select channel"), *two = buttonOf (v, "Select channel", 1);
+            check (one->getToggleState() && ! two->getToggleState(), "channel 1 is live");
+            two->onClick();
+            run (4800);
+            check (! one->getToggleState() && two->getToggleState() && l.selectedChannel() == 1, "channel 2 is live");
+            boxIn (v, "Live input")->setSelectedItemIndex (2, juce::sendNotificationSync);
+            one->onClick();
+            run (4800);
+            check (l.selectedChannel() == 0 && l.param ("live")->get() < 1.5f, "selecting a channel ends \"each through its channel\"");
+
+            auto& midi = *buttonOf (v, "MIDI control");
+            auto& selectedRec = *buttonOf (v, "Record in the selected channel");
+            const auto closed = v.getHeight();
+            const auto midiAt = midi.getBounds();
+            check (! selectedRec.isVisible(), "pedals for the selected channel are hidden");
+            midi.onClick();
+            run (480);
+            check (selectedRec.isVisible() && v.getHeight() > closed && midi.getBounds() == midiAt && v.getLocalBounds().contains (selectedRec.getBounds()) && selectedRec.getButtonText() == "selected rec: -", "until pedals are assigned");
+            selectedRec.onClick();
+            LooperProcessor::midi.add (juce::MidiMessage::controllerEvent (1, 64, 127));
+            run (480);
+            run (480);
+            check (selectedRec.getButtonText() == "selected rec: cc64" && selectedRec.getTooltip() == "Record in the selected channel (MIDI cc64)", "assigned: " + selectedRec.getButtonText());
+            midi.onClick();
+            run (480);
+            check (! selectedRec.isVisible() && v.getHeight() == closed, "hidden again");
+            l.setKey (L::onSelected (L::record), -1);
+
+            canvas.toggleCollapsed (id);
+            rec->onClick();
+            run (4800);
+            rec->onClick();
+            run (4800);
+            check (! selectedRec.isVisible() && findView (m, id)->getHeight() < 100, "small, it stays small");
+            canvas.toggleCollapsed (id);
+            run (480);
+            check (v.getHeight() == height + LoopDisplay::trackHeight && displays[0]->getHeight() == LoopDisplay::trackHeight * 2, "and has room for the new track when it opens");
+            check (add ("looper1").uid != 0 && buttonOf (*findView (m, canvas.getSelectedNode()), "Select channel") == nullptr, "one channel needs no selection");
         }
         {
             const auto was = RecorderProcessor::folder;
@@ -1483,6 +1759,34 @@ private:
                     s << sw->position();
             return s;
         };
+        {
+            // Small, it has square buttons beside its ports.
+            for (const int which : { 0, 1 })
+            {
+                auto& v = *findView (m, ids[(size_t) which]);
+                m.getCanvas().toggleCollapsed (ids[(size_t) which]);
+                const auto* sw = dynamic_cast<SwitchProcessor*> (e.get (ids[(size_t) which]));
+                bool fine = v.card().getWidth() == NodeView::collapsedWidth;
+                juce::String texts;
+                int last = -100;
+                for (int i = 0; i < 4; ++i)
+                {
+                    auto* b = buttonOf (v, ("Position " + juce::String (i + 1)).toRawUTF8());
+                    fine = fine && b != nullptr && b->isVisible() && b->getWidth() == b->getHeight() && v.card().contains (b->getBounds()) && b->getY() >= last
+                             && (b->getBounds().getCentreX() < v.getWidth() / 2) == sw->choosesInput && v.getComponentAt (b->getBounds().getCentre()) == b;
+                    last = b->getBottom();
+                    texts << b->getButtonText();
+                }
+                check (fine && texts == e.switchKeys (ids[(size_t) which]), "small, it shows square buttons: " + texts);
+                buttonOf (v, "Position 3")->onClick();
+                check (sw->position() == 2 && buttonOf (v, "Position 3")->getToggleState() && ! buttonOf (v, "Position 1")->getToggleState(), "which work");
+                e.undo();
+                m.getCanvas().sync();
+                check (sw->position() == 0 && buttonOf (v, "Position 1")->getToggleState() && buttonOf (v, "Position 4")->isVisible(), "and follow undo");
+                m.getCanvas().toggleCollapsed (ids[(size_t) which]);
+                check (buttonOf (v, "Position 1")->getWidth() > 200 && buttonOf (v, "Position 1")->getButtonText().length() > 1, "large again");
+            }
+        }
         press ('2'); press ('7'); press ('d'); press ('F');
         check (positions() == "123100000", "each key works on its own switch: " + positions());
         m.getCanvas().select (ids[2]);
@@ -1573,7 +1877,7 @@ private:
                 doubleClick (id);
                 auto* v = findView (m, id);
                 canvas.refreshNodes();
-                bool ports = shown (id) == 0 && v->card().getWidth() == NodeView::collapsedWidth && v->getHeight() < 80;
+                bool ports = shown (id) == 0 && v->card().getWidth() == NodeView::collapsedWidth && v->getHeight() < (e.get (id)->kind.startsWith ("switch") ? 96 : 80);
                 for (const bool input : { true, false })
                     for (int i = 0; i < (input ? e.get (id)->numInPorts : e.get (id)->numOutPorts); ++i)
                         ports = ports && v->portAt (v->portPosition (input, i) - v->getPosition(), input) == i

@@ -340,6 +340,30 @@ private:
     bool open = false;
 };
 
+/** A point where a cable divides: what comes in leaves through any number of cables. */
+class NodeProcessor final : public RigProcessor
+{
+public:
+    NodeProcessor() : RigProcessor ("node", "Node", 1, 1, Bypass::none) {}
+
+private:
+    void render (juce::AudioBuffer<float>&) override {}
+};
+
+/** Changes the level, or cuts the signal off. */
+class VolumeProcessor final : public RigProcessor
+{
+public:
+    VolumeProcessor();
+    bool isMuted() const { return params[1]->on(); }
+
+private:
+    float target() const { return isMuted() ? 0.0f : SmoothGain::gainOf (*params[0]); }
+    void prepare (double sampleRate, int) override { gain.reset (sampleRate, 0.02); gain.setCurrentAndTargetValue (target()); }
+    void render (juce::AudioBuffer<float>&) override;
+    juce::SmoothedValue<float> gain;
+};
+
 /** Cabinet impulse response from a .wav/.aif file. */
 class CabProcessor final : public RigProcessor
 {

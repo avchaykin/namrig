@@ -1,5 +1,7 @@
 #pragma once
 
+#include <set>
+
 #include "NodeView.h"
 
 #include <array>
@@ -21,9 +23,17 @@ public:
     void frame (double seconds);                // moves the waves, as often as the screen is drawn
     static double now() { return juce::Time::getMillisecondCounterHiRes() / 1000; }
     void refreshNodes();
+    /** A block became taller by itself: what it covers now moves down at the next tick. */
+    void hasGrown (NodeID id) { grown.insert (id.uid); }
+    void positionsRestored();       // by undo, but loopers are still as high as their tracks
     void showAll();
     void arrange();
     void deleteSelection();
+    void copySelection();
+    void cutSelection();
+    /** An effect goes onto the board that is selected. Other blocks appear below the one they were copied from, or here. */
+    void paste (std::optional<juce::Point<int>> at = {});
+    bool canPaste() const { return copied.getNumChildren() > 0; }
     bool pressSwitchKey (juce::juce_wchar);     // see Engine::switchKeys
     void themeChanged();
     bool hasSelection() const { return selectedNode != NodeID() || cableSelected; }
@@ -79,6 +89,7 @@ public:
     /** Offers effects for a place on a board, or instead of an existing pedal. */
     void showPedalMenu (NodeID board, int slot, NodeID replace, juce::Component* target);
     bool addPedal (NodeID board, int slot, const juce::String& what, NodeID replace = {});
+    bool addPedal (NodeID board, int slot, std::unique_ptr<RigProcessor>, NodeID replace = {}, bool collapsed = false);
     void movePedal (NodeID, int direction);
     void toggleCollapsed (NodeID);
     void toggleVertical (NodeID board);
@@ -128,6 +139,7 @@ private:
     void makeRoom (NodeID, int widthBefore, int widthAfter, int height = 0);
     NodeID visible (NodeID) const;
     void pushDown (NodeID);
+    std::set<juce::uint32> grown;
 public:
     /** Boards in rigs from before version 2 were smaller. */
     void makeRoomForSwitches();
@@ -193,6 +205,7 @@ private:
     juce::Path wavePath (const juce::Path&, const Wave&, float thickness) const;
 
     NodeID selectedNode;
+    juce::ValueTree copied;                     // stays when another rig is opened
     std::optional<Cable> selected, hovered;
     bool cableSelected = false, bent = false;
 

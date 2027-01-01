@@ -729,7 +729,7 @@ static void testFuzz()
         if (pick (4) == 0)
         {
             const auto board = dynamic_cast<BoardProcessor*> (e.get (any)) != nullptr ? any : e.boardOf (other);
-            const char* pedals[] = { "gate", "cab", "nam", "split" };
+            const char* pedals[] = { "gate", "cab", "nam", "volume", "split" };
             if (nodes.size() < 20)          { e.beginEdit(); e.addPedal (Engine::createBuiltIn (pedals[pick (4)]), board, pick (5) - 1); }
             if (board != NodeID())          { e.beginEdit(); e.movePedal (other, pick (5) - 1); }
             for (auto id : e.getPedals (board))
@@ -1446,15 +1446,15 @@ static void testPlayer()
 /** An engine with a looper, and an input whose value tells when it was played. */
 struct LoopRig
 {
-    explicit LoopRig (double sampleRate = 48000) : rate (sampleRate)
+    explicit LoopRig (double sampleRate = 48000, const char* kind = "looper") : rate (sampleRate)
     {
         e.prepare (rate, block, 2, 2);
         in = e.add ("input", {});
-        loop = e.add ("looper", {});
+        loop = e.add (kind, {});
         out = e.add ("output", {});
         e.connect ({ in, 0, loop, 0 });
         e.connect ({ loop, 0, out, 0 });
-        l().param ("thru")->value = 0.0f;
+        l().param ("live")->value = 0.0f;
         play (rate * 0.25);         // the fade after an edit, and a little history
     }
     LooperProcessor& l() { return *dynamic_cast<LooperProcessor*> (e.get (loop)); }
@@ -1511,6 +1511,841 @@ struct LoopRig
     std::function<float (juce::int64)> player;
     bool ticks = true;
 };
+
+/** Channels with several tracks. */
+static void testVolumeAndCopies()
+{
+    PluginCatalog catalog;
+    Engine e (catalog);
+    e.prepare (48000, 480, 2, 2);
+    const auto in = e.add ("input", {}), volume = e.add ("volume", {}), out = e.add ("output", {});
+    e.connect ({ in, 0, volume, 0 });
+    e.connect ({ volume, 0, out, 0 });
+    std::vector<float> heard;
+    const auto play = [&] (int blocks)
+    {
+        for (int k = 0; k < blocks; ++k)
+        {
+            Audio a (2, 480), b (2, 480);
+            for (int c = 0; c < 2; ++c)
+                juce::FloatVectorOperations::fill (a.getWritePointer (c), 0.1f, 480);
+            b.clear();
+            e.process (a.getArrayOfReadPointers(), 2, b.getArrayOfWritePointers(), 2, 480);
+            heard.insert (heard.end(), b.getReadPointer (0), b.getReadPointer (0) + 480);
+        }
+        return heard.back();
+    };
+    auto& v = *e.get (volume);
+    const auto whole = play (50);
+    near (whole, 0.1, 0.001, "volume: unchanged at 0 dB");
+    const auto set = [&] (const char* name, float to, double expected, const String& what)
+    {
+        const auto from = heard.size();
+        v.param (name)->value = to;
+        near (play (10), expected, 0.0005, "volume: " + what);
+        float jump = 0;
+        for (auto i = from; i < heard.size(); ++i)
+            jump = juce::jmax (jump, std::abs (heard[i] - heard[i - 1]));
+        check (jump < 0.001f, "without a click");
+    };
+    set ("level", -6, whole * 0.5012, "-6 dB");
+    set ("level", 6, whole * 1.9953, "+6 dB");
+    set ("mute", 1, 0, "muted");
+    set ("level", 0, 0, "the level doesn't matter then");
+    set ("mute", 0, whole, "heard again");
+    set ("level", -60, 0, "silent at the lowest level");
+    set ("level", -12, whole * 0.2512, "-12 dB");
+
+    {
+        // A node copies its input to any number of cables.
+        const auto node = e.add ("node", {});
+        check (! Engine::canBePedal (*e.get (node)), "a node is not a pedal");
+        e.disconnect ({ volume, 0, out, 0 });
+        v.param ("level")->value = 0.0f;
+        near (play (50), 0, 1e-6, "nothing is connected");
+        e.connect ({ volume, 0, node, 0 });
+        play (50);
+        std::vector<NodeID> ends;
+        for (int i = 1; i <= 6; ++i)
+        {
+            const auto end = e.add ("volume", {});
+            check (e.connect ({ node, 0, end, 0 }) && e.connect ({ end, 0, out, 0 }), "cable " + String (i) + " from the node");
+            ends.push_back (end);
+        }
+        for (auto end : ends)
+            e.get (end)->param ("level")->value = -20.0f;
+        near (play (50), whole * 0.6, 0.001, "all six carry the whole signal");
+        for (auto end : ends)
+            e.remove (end, false);
+        e.remove (node, true);
+        e.connect ({ volume, 0, out, 0 });
+        play (50);
+    }
+
+    // Every kind of block can be copied, with its settings.
+    for (auto& [kind, title] : Engine::builtInKinds())
+    {
+        const auto id = e.add (kind, { 120, 240 });
+        auto* p = e.get (id);
+        for (auto& q : p->params)
+            q->value = q->choices.isEmpty() ? q->min + (q->max - q->min) * (q->toggle ? 1.0f : 0.25f) : (float) (q->choices.size() - 1);
+        p->bypassed = p->bypassMode != RigProcessor::Bypass::none;
+        e.setCollapsed (id, true);
+        const auto cables = e.getCables().size();
+        const auto copy = e.paste (e.copy (id), { 500, 600 });
+        auto* q = e.get (copy);
+        bool same = q != nullptr && copy != id && q->kind == kind && q->bypassed == p->bypassed && q->params.size() == p->params.size() && e.isCollapsed (copy) == e.isCollapsed (id) && e.isCollapsed (id) == (kind != "node") && e.getPosition (copy) == juce::Point<int> (500, 600);
+        for (size_t i = 0; same && i < p->params.size(); ++i)
+            same = std::abs (p->params[i]->get() - q->params[i]->get()) < 1e-4f;
+        check (same && e.getCables().size() == cables, title + ": copied with its settings");
+        if (auto* s = dynamic_cast<SwitchProcessor*> (q))
+            check (s != nullptr && e.switchKeys (copy) != e.switchKeys (id), "a copied switch has keys of its own");
+    }
+
+    // A board with its pedals, a capture, and the pedals of a looper.
+    const auto board = e.add ("board", {});
+    for (const char* kind : { "gate", "volume", "cab" })
+        e.addPedal (Engine::createBuiltIn (kind), board, 9);
+    e.get (e.getPedals (board)[1])->param ("level")->value = -9.0f;
+    e.setCollapsed (e.getPedals (board)[2], true);
+    e.setVertical (board, true);
+    const auto tree = e.copy (board);
+    e.remove (board, false);
+    const auto second = e.paste (tree, {});
+    const auto pedals = e.getPedals (second);
+    check (pedals.size() == 3 && e.get (pedals[0])->kind == "gate" && e.get (pedals[2])->kind == "cab" && e.isVertical (second) && e.isCollapsed (pedals[2]) && ! e.isCollapsed (pedals[1])
+             && std::abs (e.get (pedals[1])->param ("level")->get() + 9) < 0.01f, "a board comes with its pedals, also if it is gone");
+    const auto nam = e.addNam (model ("wavenet.nam"), {});
+    const auto namCopy = e.paste (e.copy (nam), {});
+    check (dynamic_cast<NamProcessor*> (e.get (namCopy)) != nullptr && dynamic_cast<NamProcessor*> (e.get (namCopy))->getFile() == model ("wavenet.nam"), "a capture with its file");
+    const auto looper = e.add ("looper2", {});
+    using L = LooperProcessor;
+    dynamic_cast<L*> (e.get (looper))->setKey (L::record, 4711);
+    const auto looperTree = e.copy (looper);
+    check (dynamic_cast<L*> (e.get (e.paste (looperTree, {})))->keyFor (L::record) == -1, "a MIDI pedal goes on controlling one looper only");
+    for (auto id : e.getNodes())
+        if (dynamic_cast<L*> (e.get (id)) != nullptr)
+            e.remove (id, false);
+    check (dynamic_cast<L*> (e.get (e.paste (looperTree, {})))->keyFor (L::record) == 4711, "a looper that was cut keeps it");
+    check (e.paste (e.copy (NodeID (999999)), {}) == NodeID(), "nothing to copy");
+    play (50);
+    check (std::isfinite (heard.back()), "and all of it runs");
+}
+
+/** 0: off, 1: from the first recording, 2: always. */
+static void setClick (LooperProcessor& l, int when)
+{
+    l.param ("clicking")->value = when > 0 ? 1.0f : 0.0f;
+    l.param ("clicks")->value = when > 1 ? 1.0f : 0.0f;
+}
+
+/** Where recordings will end, how channels are compared, and what a review found. */
+static void testLoopMarks()
+{
+    using L = LooperProcessor;
+    using State = L::State;
+    const auto picture = [] (LoopRig& r, int channel, int track = 0) { const auto all = r.l().tracksOf (channel); return track < (int) all.size() ? all[(size_t) track] : L::Picture {}; };
+    const auto set = [] (LoopRig& r, const char* name, int v) { r.l().param (name)->value = (float) v; };
+    const auto tap = [] (LoopRig& r, int channel, L::Action a, double samples) { r.press (channel, a); r.play (samples); };
+    constexpr int beat = 24000, bar = beat * 4;
+
+    for (const int latency : { 0, 900 })
+        for (const int snap : { 1, 2 })
+            for (const double bars : { 0.2, 0.9, 1.2, 1.45, 1.55, 2.3, 2.8 })
+            {
+                // The mark shows where the recording would end, and then where it does.
+                L::roundTrip = latency;
+                LoopRig r;
+                set (r, "snap", snap);
+                tap (r, 0, L::record, bars * bar);
+                const auto before = picture (r, 0);
+                const auto heard = (juce::int64) std::llround (bars * bar) - latency;
+                tap (r, 0, L::record, LoopRig::block);
+                const auto during = picture (r, 0);
+                const bool ahead = before.stop > heard + LoopRig::block;
+                r.play (bar * 1.2);
+                const auto after = picture (r, 0);
+                const auto what = String (bars) + " bars, snap " + String (snap) + ", latency " + String (latency) + ": ";
+                check (before.stop == after.length && before.cuts == (before.stop < heard), what + "ends after " + String (before.stop / (double) beat) + " beats");
+                check (! ahead || (during.stop == after.length && ! during.cuts && during.state == State::closing && during.box == before.box), what + "the mark stays while it goes on");
+                check (after.stop < 0 && after.state == State::playing, what + "and then it goes");
+            }
+    {
+        L::roundTrip = 0;
+        LoopRig r;
+        tap (r, 0, L::record, bar);
+        check (picture (r, 0).stop < 0, "without snap there is no mark");
+        tap (r, 0, L::record, beat);
+        set (r, "snap", 2);
+        set (r, "mode1", 2);
+        tap (r, 0, L::record, bar * 0.7);       // from the next bar on
+        const auto p = picture (r, 0, 1);
+        check (p.state == State::recording && p.stop > 0 && p.stop <= p.box, "another track has one");
+        set (r, "mode1", 0);
+        tap (r, 0, L::record, 10);
+        r.play (bar * 2.2);
+        tap (r, 0, L::record, bar * 0.8);
+        check (picture (r, 0, 1).state == State::dubbing && picture (r, 0, 1).stop > 0, "and a layer");
+    }
+
+    // The same stripe is below the position in all channels, whatever their lengths are.
+    for (const int snap : { 0, 2 })
+    {
+        LoopRig r;
+        set (r, "snap", snap);
+        tap (r, 0, L::record, bar * 4 + (snap == 0 ? 7000 : 0));
+        tap (r, 0, L::record, bar * 2);
+        check (picture (r, 0).stripe == 0, "one channel has no stripes");
+        tap (r, 1, L::record, bar * 2 + (snap == 0 ? 3000 : 0));
+        tap (r, 1, L::record, bar * 1.5);
+        tap (r, 2, L::record, bar * 3 + (snap == 0 ? 11000 : 0));
+        tap (r, 2, L::record, bar * 1.5);
+        int same = 0, all = 0;
+        for (int i = 0; i < 200; ++i)
+        {
+            r.play (9973);
+            std::set<juce::int64> kinds;
+            for (int c = 0; c < 3; ++c)
+                kinds.insert ((picture (r, c).phase + picture (r, c).position) / picture (r, c).stripe % 4);
+            same += kinds.size() == 1 ? 1 : 0;
+            ++all;
+        }
+        check (same == all, "snap " + String (snap) + ": the same stripe sounds in all channels: " + String (same) + " of " + String (all));
+        check (snap == 0 || picture (r, 0).stripe == bar, "a stripe is a bar");
+        r.l().press (L::stopAll);
+        r.play (bar);
+        const auto still = picture (r, 1).phase;
+        r.play (bar * 2);
+        check (picture (r, 1).phase == still, "when all is silent, they stay");
+        r.l().press (L::stopAll);
+        r.play (480);
+        check (picture (r, 1).phase == still, "and are right when it starts again");
+    }
+
+    {
+        // The click is switched with its button or a pedal.
+        LoopRig r;
+        r.player = [] (juce::int64) { return 0.0f; };
+        set (r, "click", 0);
+        r.l().param ("clicks")->value = 1.0f;
+        const auto loud = [&] { const auto from = r.heard.size(); r.play (beat * 2); return *std::max_element (r.heard.begin() + (long) from, r.heard.end()) > 0.1f; };
+        check (! loud(), "the click is off");
+        r.l().setKey (L::toggleClick, 2 << 16 | 1 << 8 | 75);
+        L::midi.add (juce::MidiMessage::controllerEvent (1, 75, 127));
+        check (loud() && r.l().clicks(), "a pedal turns it on");
+        L::midi.add (juce::MidiMessage::controllerEvent (1, 75, 127));
+        r.play (beat);
+        check (! loud() && ! r.l().clicks(), "and off");
+        set (r, "click", -60);
+        r.l().switchClick();
+        check (loud(), "on, it can be heard");
+        r.l().press (L::clear);
+        r.l().param ("clicks")->value = 0.0f;
+        tap (r, 0, L::record, beat * 4 + 3000);
+        r.l().switchClick();
+        tap (r, 0, L::record, beat);
+        check (picture (r, 0).length == beat * 4, "turned off during a recording, the loop is still whole beats long");
+    }
+
+    // Longer than five minutes in whole rounds: says so, and keeps what fits.
+    {
+        LoopRig r (8000);
+        r.player = [] (juce::int64) { return 0.1f; };
+        set (r, "mode1", 2);
+        tap (r, 0, L::record, 8000 * 110);
+        tap (r, 0, L::record, 8000);
+        tap (r, 0, L::record, 8000 * 225);
+        check (picture (r, 0, 1).length == picture (r, 0).length * 2 && r.l().errorText().isNotEmpty(), "a track that gets too long ends with its round: " + r.l().errorText());
+    }
+
+    // Moved to a channel that is being recorded.
+    {
+        LoopRig r (48000, "looper2");
+        r.player = [] (juce::int64) { return 0.1f; };
+        tap (r, 0, L::record, bar);
+        tap (r, 0, L::record, beat);
+        tap (r, 0, L::play, beat);
+        tap (r, 1, L::record, beat);
+        r.l().moveTrack (picture (r, 0).slot, 1);
+        r.play (beat);
+        tap (r, 1, L::record, beat * 2);
+        check (r.l().tracksOf (1).size() == 2 && picture (r, 1, 0).state == State::playing && picture (r, 1, 1).state == State::playing, "a track that comes to a recording plays with it");
+        near (r.heard.back(), 0.2, 0.01, "both are heard");
+    }
+
+    // One round of a loop that is not whole beats long stays one.
+    for (const int snap : { 1, 2 })
+    {
+        LoopRig r;
+        set (r, "mode1", 2);
+        const auto start = r.time;
+        r.press (0, L::record);
+        r.playTo (start + 187200);
+        r.press (0, L::record);
+        r.playTo (start + 187200 * 2);
+        set (r, "snap", snap);
+        r.press (0, L::record);
+        r.playTo (start + 187200 * 3);
+        r.press (0, L::record);
+        r.play (bar * 2);
+        check (r.l().tracksOf (0).size() == 2 && picture (r, 0, 1).length == picture (r, 0).length, "snap " + String (snap) + ": one round is one round");
+    }
+
+    // A layer that is ended and begun again before the bar is over is there only once.
+    for (const int latency : { 0, 500 })
+    {
+        L::roundTrip = latency;
+        LoopRig r;
+        r.player = [] (juce::int64) { return 0.1f; };
+        set (r, "snap", 2);
+        tap (r, 0, L::record, bar * 4);
+        tap (r, 0, L::record, bar * 1.1);
+        for (int i = 0; i < 3; ++i)
+            tap (r, 0, L::record, bar * 0.1);
+        tap (r, 0, L::record, bar * 5);
+        float most = 0;
+        for (auto t = r.heard.size() - bar * 4; t < r.heard.size(); ++t)
+            most = juce::jmax (most, r.heard[t]);
+        near (most, 0.2, 0.011, "latency " + String (latency) + ": one layer, not two");
+    }
+
+    // Stopped and started before a recording is complete: no click at the bar.
+    {
+        L::roundTrip = 500;
+        LoopRig r;
+        r.player = [] (juce::int64) { return 0.2f; };
+        set (r, "snap", 2);
+        set (r, "level1", -60);
+        tap (r, 0, L::record, bar * 2);
+        tap (r, 0, L::record, bar * 2);
+        tap (r, 1, L::record, bar * 1.6);
+        tap (r, 1, L::play, bar * 0.15);
+        const auto from = r.heard.size();
+        tap (r, 1, L::play, bar * 1.5);
+        float jump = 0;
+        for (auto t = from; t < r.heard.size(); ++t)
+            jump = juce::jmax (jump, std::abs (r.heard[t] - r.heard[t - 1]));
+        check (jump < 0.01f && r.heard.back() > 0.15f, "no click when it starts: " + String (jump, 4));
+        L::roundTrip = 0;
+    }
+
+    // Selected with a pedal while each input has its own channel; and undo leaves the choice alone.
+    {
+        LoopRig r;
+        set (r, "live", 2);
+        r.l().press (L::selects (1));
+        r.play (480);
+        check (r.l().selectedChannel() == 1 && r.l().param ("live")->get() == 1.0f, "selecting a channel has an effect");
+        r.e.beginEdit();
+        set (r, "snap", 1);
+        r.l().press (L::selects (2));
+        r.play (480);
+        r.e.undo();
+        check (r.l().selectedChannel() == 2 && r.l().param ("snap")->get() == 0, "undo doesn't select another channel");
+    }
+
+    // A layer that is interrupted is still worth asking about.
+    {
+        LoopRig r;
+        tap (r, 0, L::record, bar);
+        tap (r, 0, L::record, beat);
+        const auto folder = juce::File::createTempFile (".marks");
+        juce::Array<juce::File> written;
+        check (r.l().saveLoops (folder, {}, written).isEmpty() && ! r.l().hasUnsavedLoops(), "saved");
+        folder.deleteRecursively();
+        tap (r, 0, L::record, bar);
+        r.e.prepare (48000, LoopRig::block, 2, 2);
+        check (r.l().hasUnsavedLoops(), "not with the layer");
+    }
+
+    // Recordings that begin while the user interface is busy.
+    {
+        LoopRig r (48000, "looper1");
+        set (r, "mode1", 2);
+        r.ticks = false;
+        for (int i = 0; i < 3; ++i)
+        {
+            tap (r, 0, L::record, beat);
+            tap (r, 0, L::record, beat);
+        }
+        check (r.l().tracksOf (0).size() == 3, "three tracks without a tick");
+    }
+}
+
+static void testTracks()
+{
+    testLoopMarks();
+    testVolumeAndCopies();
+    using L = LooperProcessor;
+    using State = L::State;
+    L::roundTrip = 0;
+    constexpr int seam = 240;
+    const auto stateOf = [] (LoopRig& r, int channel) { return r.l().show (channel).state; };
+    const auto setMode = [] (LoopRig& r, int channel, L::Mode m) { r.l().param ("mode" + String (channel + 1))->value = (float) m; };
+    const auto record = [] (LoopRig& r, int channel, double samples)
+    {
+        r.press (channel, L::record);
+        r.play (samples);
+        r.press (channel, L::record);
+    };
+
+    for (const auto& [kind, n] : { std::pair { "looper1", 1 }, { "looper2", 2 }, { "looper", 4 } })
+    {
+        LoopRig r (48000, kind);
+        auto& l = r.l();
+        check (l.channels == n && l.numInPorts == n && l.numOutPorts == n + 1 && l.param ("level" + String (n)) != nullptr && l.param ("level" + String (n + 1)) == nullptr, l.title + ": ports and controls");
+        for (int i = 0; i < 4; ++i)
+            r.press (i, L::record);
+        r.play (24000);
+        int sounding = 0;
+        for (int i = 0; i < 4; ++i)
+            sounding += stateOf (r, i) == State::recording ? 1 : 0;
+        check (sounding == n, "records in " + String (sounding) + " channels");
+        r.l().press (L::stopAll);
+        r.play (4800);
+        setClick (r.l(), 2);
+        r.l().param ("click")->value = 0.0f;
+        r.play (48000);
+        check (*std::max_element (r.heard.end() - 24000, r.heard.end()) > 0.5f, "the click is heard without a cable at C");
+        const auto rig = r.e.save();
+        r.e.load (rig);
+        check (dynamic_cast<L*> (r.e.get (r.e.getNodes()[1])) != nullptr && dynamic_cast<L*> (r.e.get (r.e.getNodes()[1]))->channels == n, "is the same after loading");
+    }
+
+    for (const int latency : { 0, 900 })
+    {
+        // A short part, a part across the end of the loop, and one that is longer than it.
+        L::roundTrip = latency;
+        const String name = " (latency " + String (latency) + ")";
+        LoopRig r;
+        setMode (r, 0, L::Mode::overtrack);
+        const auto start = r.time;
+        record (r, 0, 96000);
+        struct Part { juce::int64 from, length, rounds; };
+        std::vector<Part> parts { { start, 96000, 1 } };
+        const auto expected = [&] (juce::int64 t)
+        {
+            float sum = 0;
+            for (auto& p : parts)
+                if (const auto at = (t + latency - p.from) % (p.rounds * 96000); at < p.length)
+                    sum += LoopRig::at (p.from + at);
+            return sum;
+        };
+        const auto add = [&] (juce::int64 from, juce::int64 length, juce::int64 rounds, const String& what)
+        {
+            r.playTo (from);
+            r.press (0, L::record);
+            r.play (480);
+            check (stateOf (r, 0) == State::recording && r.l().tracksOf (0).size() == parts.size() + 1, what + name);
+            r.playTo (from + length);
+            r.press (0, L::record);
+            parts.push_back ({ from, juce::jmin (length, rounds * 96000), rounds });
+            r.play (4800 + latency);
+            const auto since = r.time;
+            r.play (96000 * 4);
+            const auto bad = r.wrong (since, r.time, expected);
+            check (stateOf (r, 0) == State::playing && bad <= seam * 2 * 4 * (double) parts.size(), "all tracks play together: " + String (bad) + " other samples");
+        };
+        add (start + 96000 * 2 + 24000, 24000, 1, "a second track");
+        add (start + 96000 * 8 + 72000, 48000, 1, "across the end of the loop");
+        add (start + 96000 * 14, 150000, 2, "longer than the loop");
+        add (start + 96000 * 21, 96000 + 9600, 1, "ended a fifth of a second late");
+        const auto all = r.l().tracksOf (0);
+        check (all.size() == 5 && all[0].length == 96000 && all[3].length == 192000 && all[4].length == 96000, "five tracks, one of them twice as long");
+
+        // Drawn on one time line.
+        bool same = true;
+        for (auto& p : all)
+            same = same && p.box == 192000 && std::abs (p.position - all[0].position) <= 1;
+        check (same, "on one time line");
+        const auto& part = all[1];
+        check (r.l().peakOf (part, 26000, 46000) > 0.05f && r.l().peakOf (part, 50000, 94000) == 0 && r.l().peakOf (part, 2000, 22000) == 0 && r.l().peakOf (part, 96000 + 26000, 96000 + 46000) > 0.05f,
+               "the second one is at its beat, in both rounds");
+        check (r.l().peakOf (all[3], 2000, 148000) > 0.05f && r.l().peakOf (all[3], 153000, 190000) == 0, "the long one begins at the beginning");
+
+        // As files, they begin together.
+        const auto folder = File::createTempFile (".tracks");
+        juce::Array<File> written;
+        check (r.l().saveLoops (folder, {}, written).isEmpty() && written.size() == 5 && written[1].getFileName().endsWith ("loop 1-2.wav"), "each track is a file: " + (written.size() > 1 ? written[1].getFileName() : String()));
+        if (written.size() == 5)
+        {
+            std::unique_ptr<juce::AudioFormatReader> reader (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (written[1]), true));
+            Audio file (2, 96000);
+            check (reader != nullptr && reader->lengthInSamples == 96000, "as long as the loop");
+            reader->read (&file, 0, 96000, 0, true, true);
+            check (file.getMagnitude (0, 24000 - seam) == 0 && std::abs (file.getSample (0, 30000) - LoopRig::at (parts[1].from + 6000)) < 1e-6f, "with silence before the part");
+        }
+        folder.deleteRecursively();
+
+        // Silence, and from the beginning again.
+        r.l().press (L::stopAll);
+        r.play (30000);
+        r.l().press (L::stopAll);
+        const auto again = r.time;
+        r.play (96000 * 2);
+        parts[1].from = start + 24000;
+        const auto bad = r.wrong (again + seam, r.time, [&] (juce::int64 t)
+        {
+            const auto p = t - again;
+            float sum = 0;
+            for (auto& q : { Part { start, 96000, 1 }, Part { start + 96000 * 2 + 24000, 24000, 1 }, Part { start + 96000 * 8 + 72000, 48000, 1 }, Part { start + 96000 * 14, 150000, 2 }, Part { start + 96000 * 21, 96000, 1 } })
+                if (const auto at = (p - (q.from - start) % 96000 + q.rounds * 96000) % (q.rounds * 96000); at < q.length)
+                    sum += LoopRig::at (q.from + at);
+            return sum;
+        });
+        check (bad <= seam * 20, "stopped and started, still in place: " + String (bad) + " other samples");
+        check (r.l().tracksOf (0)[0].position == (r.time - again) % 192000, "from the beginning of the time line");
+        L::roundTrip = 0;
+    }
+
+    {
+        // On the beat: early and late presses.
+        LoopRig r;
+        setMode (r, 0, L::Mode::overtrack);
+        r.l().param ("snap")->value = 1.0f;
+        const auto start = r.time;
+        record (r, 0, 96000);
+        r.playTo (start + 96000 * 2 + 24000 + 3000);        // late: from beat 2
+        record (r, 0, 24000 + 2000);                        // late: until beat 3
+        r.play (480);
+        r.playTo (start + 96000 * 4 - 4800);
+        const auto bad = r.wrong (start + 96000 * 3 + seam, r.time, [&] (juce::int64 t)
+        {
+            const auto p = (t - start) % 96000;
+            return LoopRig::at (start + p) + (p >= 24000 && p < 48000 ? LoopRig::at (start + 96000 * 2 + p) : 0.0f);
+        });
+        check (bad <= seam * 4, "a track of one beat: " + String (bad) + " other samples");
+        check (r.l().tracksOf (0)[1].beats == 4, "in a loop of four");
+        r.playTo (start + 96000 * 4 - 3000);                // early: waits
+        r.press (0, L::record);
+        r.play (480);
+        check (stateOf (r, 0) == State::waiting, "waits for the beat");
+        r.playTo (start + 96000 * 4 + 24000 * 5 - 2000);    // five beats
+        const auto now = r.l().tracksOf (0)[2];
+        check (now.state == State::recording && now.box == 192000 && now.length == 192000 && (now.bar + now.position) / now.beat == 4, "recording in its second bar");
+        r.press (0, L::record);
+        r.play (480);
+        check (stateOf (r, 0) == State::closing, "goes on until the beat");
+        r.play (9600);
+        check (stateOf (r, 0) == State::playing && r.l().tracksOf (0)[2].beats == 8, "two bars");
+    }
+
+    {
+        // Bars and beats of a first recording.
+        LoopRig r (48000, "looper1");
+        r.press (0, L::record);
+        r.play (30000);
+        auto p = r.l().tracksOf (0)[0];
+        check (p.box == 24000 * 8 && p.bar == 0 && p.position == 30000 && p.filled == 30000, "a box with two bars");
+        check (r.l().peakOf (p, 0, 29000) > 0.05f && r.l().peakOf (p, 31000, 100000) < 0, "filled as far as it was played");
+        r.play (24000 * 7);
+        p = r.l().tracksOf (0)[0];
+        check (p.box == 24000 * 16 && p.position / p.beat == 8, "then with four");
+    }
+
+    {
+        // Between channels.
+        LoopRig r (48000, "looper2");
+        const auto out2 = r.e.add ("output", {});
+        dynamic_cast<OutputProcessor*> (r.e.get (out2))->left = 1;
+        dynamic_cast<OutputProcessor*> (r.e.get (out2))->right = -1;
+        dynamic_cast<OutputProcessor*> (r.e.get (r.out))->right = -1;
+        r.e.connect ({ r.loop, 1, out2, 0 });
+        r.play (24000);
+        std::vector<float> other;
+        const auto play = [&] (int samples)
+        {
+            other.clear();
+            r.heard.clear();
+            for (int done = 0; done < samples; done += 480)
+            {
+                Audio a (2, 480), b (2, 480);
+                for (int i = 0; i < 480; ++i)
+                    for (int c = 0; c < 2; ++c)
+                        a.setSample (c, i, LoopRig::at (r.time + i));
+                b.clear();
+                r.e.process (a.getArrayOfReadPointers(), 2, b.getArrayOfWritePointers(), 2, 480);
+                for (int i = 0; i < 480; ++i)
+                {
+                    r.heard.push_back (b.getSample (0, i));
+                    other.push_back (b.getSample (1, i));
+                }
+                r.time += 480;
+                r.e.tick();
+            }
+        };
+        const auto loudest = [] (const std::vector<float>& v) { float m = 0; for (auto i = v.size() / 2; i < v.size(); ++i) m = juce::jmax (m, std::abs (v[i])); return m; };
+        setMode (r, 0, L::Mode::overtrack);
+        const auto start = r.time;
+        r.press (0, L::record);
+        play (48000);
+        r.press (0, L::record);
+        play (48000);
+        r.press (0, L::record);
+        play (48000);
+        r.press (0, L::record);
+        play (9600);
+        check (loudest (r.heard) > 0.05f && loudest (other) < 1e-6f, "two tracks in channel 1");
+        auto tracks = r.l().tracksOf (0);
+        r.l().moveTrack (tracks[1].slot, 1);
+        play (9600);
+        check (r.l().tracksOf (0).size() == 1 && r.l().tracksOf (1).size() == 1 && stateOf (r, 1) == State::playing, "one moved to channel 2");
+        const auto from = r.time;
+        play (96000);
+        int bad = 0;
+        for (size_t i = 0; i < other.size(); ++i)
+            bad += std::abs (r.heard[i] - LoopRig::at (start + (from + (juce::int64) i - start) % 48000)) > 1e-4f || std::abs (other[i] - LoopRig::at (start + 96000 + (from + (juce::int64) i - start) % 48000)) > 1e-4f ? 1 : 0;
+        check (bad <= seam * 8, "each through its output, and in time: " + String (bad) + " other samples");
+        r.l().param ("level2")->value = -60.0f;
+        play (9600);
+        check (loudest (other) < 1e-6f && loudest (r.heard) > 0.05f, "with the level of that channel");
+        r.l().param ("level2")->value = 0.0f;
+        r.press (1, L::play);
+        play (4800);
+        check (stateOf (r, 1) == State::stopped && stateOf (r, 0) == State::playing, "channels stop on their own");
+        r.l().moveTrack (r.l().tracksOf (0)[0].slot, 1);
+        play (4800);
+        check (r.l().tracksOf (0).empty() && r.l().tracksOf (1).size() == 2 && loudest (r.heard) < 1e-6f && loudest (other) < 1e-6f, "moved to a channel that is stopped, it stops, too");
+        r.press (1, L::play);
+        play (9600);
+        check (loudest (other) > 0.05f, "and plays with it");
+
+        tracks = r.l().tracksOf (1);
+        r.l().moveTrack (tracks[0].slot, 1);
+        play (480);
+        check (r.l().tracksOf (1)[1].slot == tracks[0].slot, "to the bottom of its own channel");
+        const auto versions = r.l().tracksOf (1);
+        r.press (1, L::record);         // overdub
+        play (9600);
+        r.press (1, L::record);
+        play (9600);
+        const auto after = r.l().tracksOf (1);
+        check (after.size() == 2 && after[0].version == versions[0].version && after[1].version != versions[1].version, "which is the one that is dubbed");
+
+        setMode (r, 1, L::Mode::overtrack);
+        r.press (1, L::record);
+        play (4800);
+        r.l().moveTrack (r.l().tracksOf (1)[2].slot, 0);
+        play (4800);
+        check (r.l().tracksOf (1).size() == 3 && r.l().tracksOf (0).empty(), "what is being recorded stays");
+        r.l().removeTrack (r.l().tracksOf (1)[2].slot);
+        play (4800);
+        check (r.l().tracksOf (1).size() == 2 && stateOf (r, 1) == State::playing, "but can be removed");
+        r.l().removeTrack (r.l().tracksOf (1)[0].slot);
+        r.l().removeTrack (r.l().tracksOf (1)[1].slot);
+        play (4800);
+        check (! r.l().hasLoops() && loudest (other) < 1e-6f, "all removed");
+    }
+
+    {
+        // The live input.
+        LoopRig r (48000, "looper2");
+        const auto out2 = r.e.add ("output", {});
+        dynamic_cast<OutputProcessor*> (r.e.get (out2))->left = 1;
+        dynamic_cast<OutputProcessor*> (r.e.get (out2))->right = -1;
+        dynamic_cast<OutputProcessor*> (r.e.get (r.out))->right = -1;
+        r.e.connect ({ r.loop, 1, out2, 0 });
+        r.l().param ("live")->value = 1.0f;
+        float steepest = 0, last[2] {};
+        juce::int64 t = 0;
+        const auto peaks = [&] (int samples)
+        {
+            std::array<float, 2> p {};
+            for (int done = 0; done < samples; done += 480)
+            {
+                Audio a (2, 480), b (2, 480);
+                for (int i = 0; i < 480; ++i)
+                    for (int c = 0; c < 2; ++c)
+                        a.setSample (c, i, 0.5f * (float) std::sin ((double) (t + i) * 0.02));
+                b.clear();
+                r.e.process (a.getArrayOfReadPointers(), 2, b.getArrayOfWritePointers(), 2, 480);
+                t += 480;
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < 480; ++i)
+                    {
+                        steepest = juce::jmax (steepest, std::abs (b.getSample (c, i) - last[c]));
+                        last[c] = b.getSample (c, i);
+                        p[(size_t) c] = done >= samples / 2 ? juce::jmax (p[(size_t) c], std::abs (last[c])) : 0;
+                    }
+            }
+            return p;
+        };
+        peaks (48000);
+        steepest = 0;
+        auto p = peaks (4800);
+        check (r.l().selectedChannel() == 0 && std::abs (p[0] - 0.5f) < 0.01f && p[1] < 1e-6f, "live through channel 1");
+        r.l().press (L::selects (1));
+        p = peaks (4800);
+        check (r.l().selectedChannel() == 1 && p[0] < 1e-6f && std::abs (p[1] - 0.5f) < 0.01f, "then through channel 2, from the same input");
+        r.l().press (L::selects (3));
+        peaks (480);
+        check (r.l().selectedChannel() == 1, "there is no channel 4");
+        r.l().setKey (L::selects (0), 2 << 16 | 1 << 8 | 70);
+        L::midi.add (juce::MidiMessage::controllerEvent (1, 70, 127));
+        p = peaks (4800);
+        check (r.l().selectedChannel() == 0 && std::abs (p[0] - 0.5f) < 0.01f && p[1] < 1e-6f, "a pedal selects");
+        check (steepest < 0.02f, "without a click: largest step " + String (steepest, 4));
+
+        // Pedals for whatever channel is selected.
+        const auto pedal = [] (int number) { L::midi.add (juce::MidiMessage::controllerEvent (1, number, 127)); };
+        const auto state = [&] (int channel) { return r.l().show (channel).state; };
+        for (const auto& [action, number] : { std::pair { L::onSelected (L::record), 71 }, { L::onSelected (L::play), 72 }, { L::onSelected (L::clear), 73 }, { (int) L::nextChannel, 74 } })
+            r.l().setKey (action, 2 << 16 | 1 << 8 | number);
+        pedal (71);
+        peaks (9600);
+        pedal (71);
+        peaks (4800);
+        check (state (0) == State::playing && state (1) == State::empty, "one pedal records in channel 1");
+        pedal (74);
+        pedal (71);
+        peaks (9600);
+        check (r.l().selectedChannel() == 1 && state (0) == State::playing && state (1) == State::recording, "and after \"next channel\" in channel 2");
+        pedal (71);
+        peaks (4800);
+        pedal (72);
+        peaks (4800);
+        check (state (0) == State::playing && state (1) == State::stopped, "another one stops it");
+        pedal (73);
+        peaks (4800);
+        check (state (0) == State::playing && state (1) == State::empty, "or clears it");
+        pedal (74);
+        peaks (480);
+        check (r.l().selectedChannel() == 0, "after the last channel comes the first");
+        {
+            L copy (2);
+            juce::ValueTree v ("block");
+            r.l().writeState (v, false);
+            copy.readState (v);
+            check (MidiFeed::nameOf (copy.keyFor (L::nextChannel)) == "cc74" && MidiFeed::nameOf (copy.keyFor (L::onSelected (L::record))) == "cc71", "the rig remembers these pedals");
+        }
+        pedal (73);
+        peaks (4800);
+
+        r.l().press (L::selects (1));
+        peaks (480);
+        const auto rig = r.e.save();
+        r.l().press (L::selects (0));
+        peaks (480);
+        r.e.beginEdit();
+        r.l().param ("snap")->value = 1.0f;
+        r.e.undo();
+        check (r.l().selectedChannel() == 0, "undo leaves the selection alone");
+        r.e.load (rig);
+        check (dynamic_cast<L*> (r.e.get (r.e.getNodes()[1]))->selectedChannel() == 1, "a rig remembers it");
+
+        L old (4), fresh (4);
+        juce::ValueTree v ("block");
+        old.writeState (v, false);
+        v.removeProperty ("p_live", nullptr);
+        v.setProperty ("p_thru", 1.0f, nullptr);
+        fresh.readState (v);
+        check (fresh.param ("live")->get() > 1.5f, "in an older rig, each input keeps its channel");
+        L silent (4);
+        v.setProperty ("p_thru", 0.0f, nullptr);
+        silent.readState (v);
+        check (silent.param ("live")->get() < 0.5f, "or stays silent");
+    }
+
+    {
+        // All tracks are used, then freed.
+        LoopRig r (48000, "looper1");
+        setMode (r, 0, L::Mode::overtrack);
+        for (int i = 0; i < L::maxTracks; ++i)
+        {
+            record (r, 0, 4800);
+            r.play (480);
+        }
+        check ((int) r.l().tracksOf (0).size() == L::maxTracks && r.l().errorText().isEmpty(), "sixteen tracks");
+        r.press (0, L::record);
+        r.play (960);
+        check ((int) r.l().tracksOf (0).size() == L::maxTracks && r.l().errorText().contains ("16") && stateOf (r, 0) == State::playing, "no more: " + r.l().errorText());
+        const auto before = juce::Time::getMillisecondCounterHiRes();
+        r.play (48000 * 10);
+        const auto ms = juce::Time::getMillisecondCounterHiRes() - before;
+        check (ms < 2000, "ten seconds of them take " + String (ms, 0) + " ms");
+        r.press (0, L::clear);
+        r.play (4800);
+        record (r, 0, 24000);
+        r.play (4800);
+        check (r.l().tracksOf (0).size() == 1 && r.l().errorText().isEmpty() && stateOf (r, 0) == State::playing, "cleared, there is room again");
+    }
+
+    {
+        // A few notes over a long loop: most of the track is silence, which needs memory first.
+        LoopRig r (48000, "looper1");
+        setMode (r, 0, L::Mode::overtrack);
+        const auto start = r.time;
+        constexpr juce::int64 length = 48000 * 50;
+        record (r, 0, (double) length);
+        r.playTo (start + length + 96000);
+        record (r, 0, 24000);
+        r.play (480);
+        r.press (0, L::play);           // stopped and started while the silence is written
+        r.play (4800);
+        r.press (0, L::play);
+        const auto again = r.time;
+        r.play ((double) length);
+        const auto bad = r.wrong (again + seam, r.time, [&] (juce::int64 t)
+        {
+            const auto p = (t - again) % length;
+            return LoopRig::at (start + p) + (p >= 96000 && p < 120000 ? LoopRig::at (start + length + p) : 0.0f);
+        });
+        check (bad <= seam * 4, "silence where nothing was played: " + String (bad) + " other samples");
+        juce::Array<File> written;
+        const auto folder = File::createTempFile (".tracks");
+        check (r.l().saveLoops (folder, {}, written).isEmpty() && written.size() == 2, "both can be saved");
+        folder.deleteRecursively();
+    }
+
+    for (const int snap : { 0, 1 })
+    {
+        // Another sample rate, and undo.
+        LoopRig r (48000, "looper2");
+        setMode (r, 0, L::Mode::overtrack);
+        r.l().param ("snap")->value = (float) snap;
+        r.player = [] (juce::int64 t) { return t % 1000 == 0 ? 0.2f : 0.0f; };
+        record (r, 0, snap != 0 ? 48000 : 47111);
+        r.play (30000);
+        record (r, 0, 60000);
+        r.play (30000);
+        record (r, 1, 48000);
+        r.play (9600);
+        auto all = r.l().tracksOf (0);
+        check (all.size() == 2 && all[1].length == all[0].length * 2 && r.l().tracksOf (1).size() == 1, "two tracks and one");
+        for (const double rate : { 44100.0, 96000.0, 48000.0 })
+        {
+            const auto place = (double) all[1].offset / (double) all[1].length;
+            r.e.prepare (rate, 480, 2, 2);
+            r.play (480);
+            all = r.l().tracksOf (0);
+            check (all.size() == 2 && all[1].length == all[0].length * 2 && all[0].box == all[1].length, String (rate) + " Hz: still exactly twice as long");
+            near ((double) all[1].offset / (double) all[1].length, place, 0.0001, "at the same place");
+        }
+        r.e.beginEdit (r.loop);
+        r.e.remove (r.loop, true);
+        r.play (4800);
+        r.e.undo();
+        r.play (4800);
+        check (r.l().tracksOf (0).size() == 2 && r.l().tracksOf (1).size() == 1 && stateOf (r, 0) == State::stopped, "undo brings back all tracks, each in its channel");
+
+        // The sound stops right after a recording: the silence behind it is still missing.
+        r.press (0, L::play);
+        r.play (4800);
+        record (r, 0, 24000);
+        r.play (480);
+        r.play (480);
+        r.e.prepare (48000, 480, 2, 2);
+        r.play (4800);
+        check (r.l().tracksOf (0).size() == 3, "a track that was recorded completely is kept");
+        record (r, 0, 24000);
+        r.play (30000);
+        r.press (0, L::record);
+        r.play (4800);
+        r.e.prepare (48000, 480, 2, 2);
+        r.play (480);
+        check (r.l().tracksOf (0).size() == 4, "one that was interrupted is not");
+    }
+}
 
 static void testLooper()
 {
@@ -1672,11 +2507,11 @@ static void testLooper()
     {
         // One cable on each side is enough; with more, each track has its own.
         LoopRig r;
-        r.l().param ("thru")->value = 1.0f;
+        r.l().param ("live")->value = 1.0f;
         const auto start = r.time;
         r.play (4800);
         check (r.wrong (start + seam, r.time, [] (juce::int64 t) { return LoopRig::at (t); }) == 0, "the input is heard once");
-        r.l().param ("thru")->value = 0.0f;
+        r.l().param ("live")->value = 0.0f;
         r.press (3, L::record);
         r.play (20000);
         r.press (3, L::record);
@@ -1694,7 +2529,7 @@ static void testLooper()
         r.l().param ("click")->value = -6.0f;
         r.play (48000);
         check (std::abs (r.heard.back()) < 1e-6f, "no click unless it is chosen");
-        r.l().param ("clicks")->value = 2.0f;
+        setClick (r.l(), 2);
         r.play (48000);
         int clicks = 0;
         for (auto t = r.heard.size() - 48000, last = t - 10000; t < r.heard.size(); ++t)
@@ -1704,7 +2539,7 @@ static void testLooper()
                 last = t;
             }
         check (clicks == 2, "two clicks in a second at 120 bpm: " + String (clicks));
-        r.e.connect ({ r.loop, L::clickPort, out2, 0 });
+        r.e.connect ({ r.loop, r.l().clickPort, out2, 0 });
         r.play (48000);
         left = 0;
         for (auto t = r.heard.size() - 24000; t < r.heard.size(); ++t)
@@ -1847,7 +2682,7 @@ static void testLooper()
         r.press (1, L::record);
         r.play (4800);
         r.l().param ("click")->value = -59.0f;
-        r.l().param ("clicks")->value = (float) clicks;
+        setClick (r.l(), clicks);
         const auto distance = [&r]
         {
             r.play (4800);
@@ -1949,7 +2784,7 @@ static void testLooper()
             LoopRig r;
             r.player = [] (juce::int64) { return 0.0f; };
             r.l().param ("click")->value = 0.0f;
-            r.l().param ("clicks")->value = 1.0f;
+            setClick (r.l(), 1);
             r.l().param ("snap")->value = (float) snap;
             r.play (48000 + 7777);
             const auto loud = [&r] (size_t from)        // where clicks begin
@@ -2001,7 +2836,7 @@ static void testLooper()
         // The first click is as loud as the others, whatever happened to the slider before.
         LoopRig r;
         r.player = [] (juce::int64) { return 0.0f; };
-        r.l().param ("clicks")->value = 1.0f;
+        setClick (r.l(), 1);
         for (const float level : { -40.0f, 0.0f, -30.0f })
         {
             r.l().param ("click")->value = level;
@@ -2026,7 +2861,7 @@ static void testLooper()
     {
         // A loop that began between two beats stays there when the sample rate changes.
         LoopRig r;
-        r.l().param ("clicks")->value = (float) clicks;
+        setClick (r.l(), clicks);
         r.press (0, L::record);
         r.play (96000);
         r.press (0, L::record);
@@ -2054,7 +2889,7 @@ static void testLooper()
     {
         // Without snap, a loop that was played to the click still stays with it.
         LoopRig r;
-        r.l().param ("clicks")->value = 1.0f;
+        setClick (r.l(), 1);
         const auto start = r.time;
         r.press (0, L::record);
         r.playTo (start + 96000 * 2 + off);
@@ -2072,10 +2907,10 @@ static void testLooper()
         t.removeProperty ("p_clicks", nullptr);
         t.setProperty ("p_click", -60.0f, nullptr);
         b2.readState (t);
-        check (b2.param ("clicks")->get() < 0.5f && b2.param ("click")->get() > -20, "an older rig without a click");
+        check (! b2.clicks() && b2.param ("click")->get() > -20, "an older rig without a click");
         t.setProperty ("p_click", -20.0f, nullptr);
         b2.readState (t);
-        check (b2.param ("clicks")->get() > 1.5f && std::abs (b2.param ("click")->get() + 20) < 0.01f, "and one with it");
+        check (b2.clicks() && b2.param ("clicks")->on() && std::abs (b2.param ("click")->get() + 20) < 0.01f, "and one with it");
     }
 
     {
@@ -2107,9 +2942,15 @@ static void testLooper()
             L::midi.add (juce::MidiMessage::controllerEvent (1, 20 + (int) (random() % 8), 127));
             if (i % 50 == 0)
                 l.learn ((int) (random() % L::numActions));
-            for (int t = 0; t < L::tracks; ++t)
-                for (int k = 0; k < 20; ++k)
-                    peak = juce::jmax (peak, l.peakBetween (t, k / 20.0, (k + 1) / 20.0));
+            for (int t = 0; t < l.channels; ++t)
+                for (auto& p : l.tracksOf (t))
+                    for (int k = 0; k < 20; ++k)
+                        peak = juce::jmax (peak, l.peakOf (p, p.box * k / 20, p.box * (k + 1) / 20));
+            l.param ("mode" + String (random() % 4 + 1))->value = (float) (random() % 3);
+            if (i % 3 == 0)
+                l.moveTrack ((int) (random() % L::maxTracks), (int) (random() % 4));
+            if (i % 9 == 0)
+                l.removeTrack ((int) (random() % L::maxTracks));
             if (i % 100 == 99)
             {
                 juce::Array<File> written;
@@ -2143,7 +2984,7 @@ static void testLooper()
             if (dice < 70)          r.l().press ((int) (random() % L::numActions));
             else if (dice < 80)     r.l().param ("snap")->value = (float) (random() % 3);
             else if (dice < 85)     r.l().param ("mode" + String (random() % 4 + 1))->value = (float) (random() % 2);
-            else if (dice < 88)     r.l().param (random() % 2 == 0 ? "click" : "clicks")->value = (float) (random() % 3);
+            else if (dice < 88)     { r.l().param ("click")->value = (float) (random() % 3); setClick (r.l(), (int) (random() % 3)); }
             else if (dice < 91)     r.e.bpm = 40 + (int) (random() % 200);
             else if (dice < 93)     L::roundTrip = (int) (random() % 4000);
             else if (dice < 94)     r.e.prepare (random() % 2 == 0 ? 48000 : 44100, 480, 2, 2);
@@ -2202,7 +3043,7 @@ int main (int argc, char** argv)
     RecorderProcessor::toTrash = [] (const File& f) { return f.deleteFile(); };      // nothing of ours goes to the real one
     const std::vector<std::pair<String, std::function<void()>>> suites {
         { "nam", testNam }, { "routing", testRouting }, { "state", testState }, { "drift", testDrift },
-        { "fuzz", testFuzz }, { "library", testLibrary }, { "recorder", testRecorder }, { "looper", testLooper }, { "player", testPlayer }, { "plugins", testPlugins },
+        { "fuzz", testFuzz }, { "library", testLibrary }, { "recorder", testRecorder }, { "looper", testLooper }, { "tracks", testTracks }, { "player", testPlayer }, { "plugins", testPlugins },
         { "vst3", testVst3 } };
 
     for (auto& [name, test] : suites)

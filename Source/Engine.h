@@ -117,6 +117,13 @@ public:
     bool load (const juce::ValueTree&, bool withPlugins = true, const juce::String& newDocument = {});
     void clear();
 
+    /** A block with its settings, and with its pedals if it is a board. Without cables and recordings. */
+    juce::ValueTree copy (NodeID);
+    /** Like the copied block, but without its pedals. Plugins may take a while to load. */
+    std::unique_ptr<RigProcessor> createFrom (const juce::ValueTree& copied) { return create (copied.getChild (0), true); }
+    NodeID paste (const juce::ValueTree& copied, juce::Point<int>);
+    static bool isCollapsed (const juce::ValueTree& copied);
+
     /** Call before a change that the user can undo. */
     void beginEdit (NodeID aboutToBeRemoved = {});
     bool canUndo() const { return ! undoStack.empty(); }
@@ -160,6 +167,7 @@ private:
     };
 
     void assignSwitchKeys();
+    void freeMidiKeys (NodeID);
     NodeID addProcessor (std::unique_ptr<RigProcessor>, juce::Point<int>, NodeID = {});
     std::unique_ptr<RigProcessor> create (const juce::ValueTree&, bool withPlugins);
     juce::ValueTree snapshot (const std::function<bool (NodeID)>& heavy) const;

@@ -548,6 +548,19 @@ void SwitchProcessor::render (AudioBuffer<float>& b)
 }
 
 //==============================================================================
+VolumeProcessor::VolumeProcessor() : RigProcessor ("volume", "Volume", 1, 1, Bypass::dry)
+{
+    addParam ("level", "Level", "dB", -60, 24, 0, -6);
+    addToggle ("mute", "Mute", false);
+}
+
+void VolumeProcessor::render (AudioBuffer<float>& b)
+{
+    gain.setTargetValue (target());
+    gain.applyGain (b, b.getNumSamples());
+}
+
+//==============================================================================
 GateProcessor::GateProcessor() : RigProcessor ("gate", "Noise gate", 1, 1, Bypass::dry)
 {
     addParam ("threshold", "Threshold", "dB", -90, -10, -60);

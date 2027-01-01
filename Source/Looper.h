@@ -30,10 +30,14 @@ private:
     juce::CriticalSection writers;      // the audio thread only reads
 };
 
-/** Four loops that play together, each with an input and an output of its own.
+/** One, two or four channels with loops, each with an input and an output of its own.
+
+    A channel holds any number of tracks that play together: a recording adds to the lowest
+    one, replaces it, or becomes a track of its own. That one is as long as the channel's
+    loop, or a multiple of it, with silence where nothing was played.
 
     An input without a cable listens to the one before it, and an output without a cable
-    plays through the one before it: one cable on each side is enough to use all tracks.
+    plays through the one before it: one cable on each side is enough to use all channels.
 
     Everything that is played lags behind what is heard by the latency of the devices. So
     sound is stored where the player heard it: `heard` is the time of the loops at the ears.
@@ -42,20 +46,33 @@ private:
 class LooperProcessor final : public RigProcessor
 {
 public:
-    static constexpr int tracks = 4, clickPort = 4;
-    enum Action { record, play, clear, actionsPerTrack, stopAll = tracks * actionsPerTrack, numActions };
+    static constexpr int maxChannels = 4, maxTracks = 16;
+    enum Action { record, play, clear, actionsPerChannel, stopAll = maxChannels * actionsPerChannel, selectFirst,
+                  selectedFirst = selectFirst + maxChannels, nextChannel = selectedFirst + actionsPerChannel, toggleClick, numActions };
     enum class State { empty, waiting, recording, closing, playing, dubbing, stopped };
+    enum class Mode { overdub, overwrite, overtrack };
     enum class Snap { off, beat, bar };
+    enum class Live { off, selected, all };     // all: each input with a cable through its own channel
     enum class Click { off, fromRecording, always };
 
-    LooperProcessor();
+    explicit LooperProcessor (int numChannels = maxChannels);
+    const int channels, clickPort;
+    static bool isKind (const juce::String& k) { return k.startsWith ("looper"); }
 
     /** From the input to the output of the devices, in samples. */
     static inline std::atomic<int> roundTrip { 0 };
     static inline MidiFeed midi;
 
-    static int actionOf (int track, Action a) { return track * actionsPerTrack + a; }
+    static int selects (int channel) { return selectFirst + channel; }
+    static int onSelected (Action a) { return selectedFirst + a; }      // for pedals: in the channel that is selected then
+    static int actionOf (int channel, Action a) { return channel * actionsPerChannel + a; }
     void press (int action) { presses.add (action); }
+    /** To the bottom of another channel, or of its own. Not while it is being recorded. */
+    void moveTrack (int slot, int channel) { presses.add (moveCommand + slot * maxChannels + channel); }
+    void removeTrack (int slot) { presses.add (removeCommand + slot); }
+
+    /** The live input goes through the output of this channel. */
+    int selectedChannel() const { return selected; }
 
     //=== MIDI =================================================================
     void learn (int action) { learning = action; learnFrom = midi.position(); }     // -1: stop
@@ -65,11 +82,32 @@ public:
 
     //=== For the display ======================================================
     struct Shown { State state; double seconds, position; int beats; };
-    Shown show (int track) const;
-    /** The loudest sample between two places of a loop, which are 0 to 1. */
-    float peakBetween (int track, double from, double to) const;
+    Shown show (int channel) const;                     // the track that is being recorded, or the first one
+
+    /** One track as it is drawn, in samples. All tracks of a channel share one time line, whose
+        length is that of the longest: shorter ones are repeated. */
+    struct Picture
+    {
+        int slot; State state;
+        juce::int64 length, filled;                     // filled: what has been recorded of it
+        juce::int64 box, offset;                        // the time line, and where in the track it begins
+        juce::int64 position;                           // on the time line, now
+        juce::int64 beat, bar;                          // a beat, and how far into a bar the time line begins
+        juce::int64 stop;                               // where the recording will end, on the time line; -1: wherever it is ended
+        bool cuts;                                      // what was played behind it will be cut off
+        /** Channels are compared by stripes of four kinds, each as long as a bar: what has the same kind sounds
+            at the same time. The time line begins `phase` into the first kind. 0: nothing to compare with. */
+        juce::int64 stripe, phase;
+        int beats, version;
+    };
+    std::vector<Picture> tracksOf (int channel) const;  // from top to bottom
+    /** The loudest sample between two places of the time line; -1 if nothing was recorded there yet. */
+    float peakOf (const Picture&, juce::int64 from, juce::int64 to) const;
     int beatNow() const { return shownBeat; }           // of the bar, 0 to 3; -1: it begins with the next recording
     double tempo() const;                               // of the loops, which may not be that of the rig any more
+
+    bool clicks() const { return clicking->on(); }
+    void switchClick();
 
     /** The ports with cables, one bit each. */
     void setConnected (int inputs, int outputs);
@@ -81,7 +119,7 @@ public:
     void setLoops (std::shared_ptr<Loops>);             // only before it plays
     bool hasLoops() const;
     bool hasUnsavedLoops() const { return hasUnsaved (*loops); }
-    /** Writes each loop as a WAV file. Returns an error, or nothing. */
+    /** Writes each track as a WAV file. Returns an error, or nothing. */
     juce::String saveLoops (const juce::File& folder, const juce::String& description, juce::Array<juce::File>& written) { return save (*loops, folder, description, written); }
     static bool hasUnsaved (const Loops&);              // also if something is being recorded now
     static juce::String save (Loops&, const juce::File& folder, const juce::String& description, juce::Array<juce::File>& written);
@@ -96,33 +134,51 @@ public:
     static constexpr double longest = 300;              // seconds
 
 private:
+    static constexpr int moveCommand = 1000, removeCommand = 2000;
     void prepare (double, int) override;
     void render (juce::AudioBuffer<float>&) override;
 
     struct Track;
     void perform (int action, juce::int64 now);
-    void pressRecord (int track, juce::int64 now);
-    void pressPlay (int track, juce::int64 now);
+    void pressRecord (int channel, juce::int64 now);
+    void pressPlay (int channel, juce::int64 now);
     void playAll (juce::int64 now);
-    void halt (int track, juce::int64 now);
-    void finish (int track, juce::int64 now);
-    void dub (int track, juce::int64 from, juce::int64 ramp);
-    void write (int track, juce::int64 now, int budget);
-    bool othersSound (int track) const;
-    bool gridIsFixed (int track) const;
-    Click clickMode() const { return (Click) juce::roundToInt (clicks->get()); }
+    void halt (int channel, juce::int64 now);
+    void finish (Track&, juce::int64 now);
+    struct End { juce::int64 played, length; };
+    End endOf (const Track&, juce::int64 heard) const;
+    juce::int64 stopOf (const Track&, juce::int64 heard) const;
+    juce::int64 unitOf (const Track&) const;
+    void begin (Track&, int channel, juce::int64 from);
+    void dub (Track&, juce::int64 from, juce::int64 ramp);
+    void write (Track&, juce::int64 now, int budget);
+    void arrive (Track&, juce::int64 now);
+    Track* claim();
+    Track* lowest (int channel) const;
+    bool sounds (int channel) const;
+    bool othersSound (int channel) const;
+    bool isLive (int channel, int inputs) const;
+    bool gridIsFixed() const;
+    static int fadeOf (double rate) { return juce::jlimit (16, 2000, (int) (rate * 0.005)); }
+    static void interrupt (Loops&);
+    static void publish (Loops&);
+    static juce::int64 beginningOf (const Loops&, int channel);
+    Mode modeOf (int channel) const { return (Mode) juce::roundToInt (modes[(size_t) channel]->get()); }
+    Click clickMode() const { return ! clicking->on() ? Click::off : clickStarts->on() ? Click::always : Click::fromRecording; }
     /** The beat goes on by itself. Otherwise it begins with the first recording, and stops with the loops. */
     bool beatIsFree() const { return clickMode() == Click::always; }
     juce::int64 unit() const;
     juce::int64 nearest (juce::int64 time) const;
     juce::int64 recent (juce::int64 beat, juce::int64 now) const;
-    float history (int track, int side, juce::int64 time) const;
+    float history (int channel, int side, juce::int64 time) const;
 
     std::shared_ptr<Loops> loops;
     MidiFeed presses;
     juce::uint32 pressesRead = 0, midiRead = 0;
     std::array<std::atomic<int>, numActions> keys;
     bool keysKnown = false;
+    std::atomic<int> selected { 0 };    // like the pedals, this is not a step for undo
+    std::array<float, maxChannels> liveGain {};
     std::atomic<int> learning { -1 };
     juce::uint32 learnFrom = 0;
     std::atomic<juce::uint32> learned { 0 };     // what came before this was for learning, not for playing
@@ -133,13 +189,15 @@ private:
     std::vector<float> ring;            // the last seconds of each input, in all channels
     juce::int64 ringSize = 0, known = 0;        // samples in the ring that are valid
     std::atomic<int> connectedIns { 1 }, connectedOuts { 1 };
-    std::array<SmoothGain, tracks> levels;
+    std::array<SmoothGain, maxChannels> levels;
+    std::array<float, kMaxBlock> gains {};
     SmoothGain clickLevel;
-    std::array<Param*, tracks> modes {};
-    Param *snap = nullptr, *thru = nullptr, *click = nullptr, *clicks = nullptr;
+    std::array<Param*, maxChannels> modes {};
+    Param *snap = nullptr, *live = nullptr, *click = nullptr, *clicking = nullptr, *clickStarts = nullptr;
     juce::int64 clickStart = -1;        // of the first click, which can be a little late
     float clickGate = 0;
     std::atomic<int> shownBeat { 0 };
-    std::atomic<bool> full { false };
+    enum class Problem { none, tooLong, tooMany, notReady };
+    std::atomic<Problem> problem { Problem::none };
     juce::String error;
 };

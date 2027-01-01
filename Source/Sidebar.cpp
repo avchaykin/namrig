@@ -158,10 +158,10 @@ void Sidebar::rebuild()
     {
         const std::map<String, String> tags {
             { "input", "from interface" }, { "output", "to L / R / device" }, { "nam", "amp capture" }, { "cab", "impulse response" },
-            { "gate", "remove hum" }, { "split", "1 in, 2 out" }, { "mix2", "2 in, 1 out" }, { "mix4", "4 in, 1 out" },
+            { "volume", "level, mute" }, { "gate", "remove hum" }, { "node", "1 in, many out" }, { "split", "1 in, 2 out" }, { "mix2", "2 in, 1 out" }, { "mix4", "4 in, 1 out" },
             { "switchin", "1 of 4 in" }, { "switchout", "1 of 4 out" },
             { "board", "effects in a row" }, { "recorder", "saves mp3" },
-            { "looper", "4 loops, midi" }, { "spectrum", "shows pitch" } };
+            { "looper1", "1 loop channel" }, { "looper2", "2 loop channels" }, { "looper", "4 loop channels" }, { "spectrum", "shows pitch" } };
         for (auto& [kind, title] : Engine::builtInKinds())
             add ("building blocks", { title, tags.at (kind), "block:" + kind, {} });
     }

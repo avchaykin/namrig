@@ -97,6 +97,7 @@ void SpectrumDisplay::update (SpectrumProcessor& p)
     allocate();
     view = juce::roundToInt (p.param ("view")->get());
     floor = p.param ("floor")->get();
+    palette = juce::roundToInt (p.param ("colours")->get());
     const auto position = p.position();
     if (! p.param ("freeze")->on() && position != seen)
     {
@@ -109,15 +110,37 @@ void SpectrumDisplay::update (SpectrumProcessor& p)
         }
         addRow();
     }
-    if (drawnScheme != theme::scheme)
+    if (drawnScheme != theme::scheme || drawnPalette != palette)
         drawRows();
     repaint();
 }
 
-juce::Colour SpectrumDisplay::colourFor (float level) const
+void SpectrumDisplay::chooseColours()
 {
-    return level < 0.6f ? theme::paper().interpolatedWith (theme::signal(), level / 0.6f)
-                        : theme::signal().interpolatedWith (theme::scheme <= theme::blackOnWhite ? theme::signal() : theme::ink(), (level - 0.6f) / 0.4f);
+    static const std::vector<juce::uint32> palettes[] = {
+        {},
+        { 0x000004, 0x1c1044, 0x4f127b, 0x812581, 0xb5367a, 0xe55064, 0xfb8761, 0xfec287, 0xfcfdbf },       // magma
+        { 0x000004, 0x1f0c48, 0x550f6d, 0x88226a, 0xba3655, 0xe35933, 0xf98c0a, 0xf9c932, 0xfcffa4 },       // fire
+        { 0x440154, 0x482878, 0x3e4989, 0x31688e, 0x26828e, 0x1f9e89, 0x35b779, 0x6ece58, 0xb5de2b, 0xfde725 },     // viridis
+        { 0x000000, 0x04122e, 0x0a3161, 0x1c6ca8, 0x4db4d7, 0xa8e6ef, 0xffffff },       // ice
+        { 0x30123b, 0x4669e0, 0x1bcfd4, 0x61fc6c, 0xd2e935, 0xfe9b2d, 0xda3907, 0x7a0403 },     // rainbow
+        { 0x000000, 0xffffff } };       // grey
+    std::vector<juce::Colour> stops;
+    for (auto c : palettes[(size_t) juce::jlimit (0, (int) std::size (palettes) - 1, palette)])
+        stops.push_back (juce::Colour (0xff000000 | c));
+    for (size_t i = 0; i < colours.size(); ++i)
+    {
+        const auto level = (float) i / 255;
+        if (! stops.empty())
+        {
+            const auto at = level * (float) (stops.size() - 1);
+            const auto n = juce::jmin ((size_t) at, stops.size() - 2);
+            colours[i] = stops[n].interpolatedWith (stops[n + 1], at - (float) n);
+        }
+        else
+            colours[i] = level < 0.6f ? theme::paper().interpolatedWith (theme::signal(), level / 0.6f)
+                                      : theme::signal().interpolatedWith (theme::scheme <= theme::blackOnWhite ? theme::signal() : theme::ink(), (level - 0.6f) / 0.4f);
+    }
 }
 
 void SpectrumDisplay::addRow()
@@ -126,20 +149,19 @@ void SpectrumDisplay::addRow()
     auto* row = rows.data() + newest * columns;
     for (int x = 0; x < columns; ++x)
         row[x] = (juce::uint8) juce::roundToInt (255 * juce::jlimit (0.0f, 1.0f, 1 - now[(size_t) x] / floor));
-    if (drawnScheme != theme::scheme)
+    if (drawnScheme != theme::scheme || drawnPalette != palette)
         return;
     juce::Image::BitmapData pixels (picture, 0, newest, columns, 1, juce::Image::BitmapData::writeOnly);
     for (int x = 0; x < columns; ++x)
-        pixels.setPixelColour (x, 0, colourFor ((float) row[x] / 255));
+        pixels.setPixelColour (x, 0, colours[row[x]]);
 }
 
 /** All of it again, in other colours. */
 void SpectrumDisplay::drawRows()
 {
     drawnScheme = theme::scheme;
-    std::array<juce::Colour, 256> colours;
-    for (size_t i = 0; i < colours.size(); ++i)
-        colours[i] = colourFor ((float) i / 255);
+    drawnPalette = palette;
+    chooseColours();
     juce::Image::BitmapData pixels (picture, juce::Image::BitmapData::writeOnly);
     for (int y = 0; y < numRows; ++y)
         for (int x = 0; x < columns; ++x)
@@ -231,70 +253,251 @@ void SpectrumDisplay::paint (juce::Graphics& g)
     {
         g.setColour (theme::ink());
         theme::fill (g, (float) pointer, 0, 1, (float) axis.getY());
+        if (palette > 0 && ! below.isEmpty())       // these are dark, also in light colours
+        {
+            g.setColour (juce::Colours::white);
+            theme::fill (g, (float) pointer, (float) below.getY(), 1, (float) below.getHeight());
+        }
     }
 }
 
 //==============================================================================
-static constexpr int barWidth = 3;
+bool LoopDisplay::Shape::records() const
+{
+    using State = LooperProcessor::State;
+    return now.state == State::recording || now.state == State::waiting || now.state == State::dubbing || now.state == State::closing || now.stop >= 0;
+}
+
+juce::Rectangle<int> LoopDisplay::boxOf (int track) const
+{
+    return boundsOf (track).withWidth (numBars() * barWidth + 6);
+}
 
 void LoopDisplay::update (const LooperProcessor& p)
 {
     using State = LooperProcessor::State;
-    const auto next = p.show (track);
-    const auto count = juce::jmax (1, (getWidth() - 106) / barWidth);
-    std::vector<float> heights ((size_t) count, 0.0f);
-    if (next.seconds > 0)
-        for (int i = 0; i < count; ++i)
-            heights[(size_t) i] = p.peakBetween (track, (double) i / count, (double) (i + 1) / count);
-
-    const auto length = next.beats > 0 && next.state != State::recording ? String (next.beats) + (next.beats == 1 ? " beat" : " beats") : String (next.seconds, 1) + " s";
-    String text;
-    switch (next.state)
+    const auto next = p.tracksOf (channel);
+    const auto count = numBars();
+    bool changed = next.size() != tracks.size();
+    tracks.resize (next.size());
+    for (size_t i = 0; i < next.size(); ++i)
     {
-        case State::empty:      text = "empty"; break;
-        case State::waiting:    text = "waits"; break;
-        case State::recording:  text = "rec " + length; break;
-        case State::closing:    text = "to the beat"; break;
-        case State::dubbing:    text = p.param ("mode" + String (track + 1))->on() ? "overwrites" : "overdubs"; break;
-        case State::playing:
-        case State::stopped:    text = length; break;
+        auto& t = tracks[i];
+        const auto& n = next[i];
+        const auto seconds = (double) (n.state == State::recording ? n.filled : n.length) / (p.tempo() * (double) n.beat / 60.0);
+        const auto place = (n.bar + n.position) / n.beat;
+        String text;
+        switch (n.state)
+        {
+            case State::empty:      break;
+            case State::waiting:    text = "waits"; break;
+            case State::recording:  text = "bar " + String (place / 4 + 1) + "." + String (place % 4 + 1); break;
+            case State::closing:    break;
+            case State::dubbing:    text = p.param ("mode" + String (channel + 1))->get() > 0.5f ? "over" : "dub"; break;
+            case State::playing:
+            case State::stopped:    text = n.beats > 0 ? String (n.beats) + (n.beats == 1 ? " beat" : " beats") : String (seconds, 1) + " s"; break;
+        }
+        if (n.stop >= 0 && n.state != State::recording && n.state != State::dubbing)        // it goes on until then
+        {
+            const auto end = (n.bar + n.stop + n.beat / 2) / n.beat;
+            text = "end " + String (end / 4 + 1) + "." + String (end % 4 + 1);
+        }
+        const auto& old = t.now;
+        const bool same = old.slot == n.slot && old.version == n.version && old.length == n.length && old.box == n.box && old.offset == n.offset
+                           && old.filled == n.filled && (int) t.bars.size() == count;
+        if (! same || n.state == State::dubbing || old.state == State::dubbing)
+        {
+            t.bars.resize ((size_t) count);
+            for (int k = 0; k < count; ++k)
+                t.bars[(size_t) k] = p.peakOf (n, n.box * k / count, n.box * (k + 1) / count);
+            changed = true;
+        }
+        const auto x = [&] (const LooperProcessor::Picture& q) { return q.box > 0 ? q.position * count * barWidth / q.box : 0; };
+        changed = changed || x (old) != x (n) || old.state != n.state || text != t.label || old.bar != n.bar
+                    || old.stop != n.stop || old.cuts != n.cuts || old.stripe != n.stripe || old.phase != n.phase;
+        t.now = n;
+        t.label = text;
     }
-    const auto x = [&] (const LooperProcessor::Shown& s) { return (int) (s.position * count * barWidth); };
-    if (next.state == shown.state && text == label && x (next) == x (shown) && heights == bars)
-        return;
-    shown = next;
-    label = text;
-    bars = std::move (heights);
-    repaint();
+    if (changed)
+        repaint();
+}
+
+void LoopDisplay::drawTrack (juce::Graphics& g, int index) const
+{
+    using State = LooperProcessor::State;
+    const auto& t = tracks[(size_t) index];
+    const bool records = t.records();
+    const auto whole = boundsOf (index);
+    auto right = whole.withTrimmedLeft (boxOf (index).getWidth());
+    const auto cross = right.removeFromRight (16);
+    g.setColour (records ? theme::alert() : t.now.state == State::playing ? theme::ink() : theme::dim());
+    theme::textRight (g, t.label, (float) right.getRight(), right);
+    g.setColour (hovered == t.now.slot ? theme::ink() : theme::faint());
+    theme::textRight (g, theme::utf ("×"), (float) cross.getRight() - 1, cross);
+
+    g.setColour (records ? theme::alert() : hovered == t.now.slot ? theme::ink() : theme::faint());
+    theme::frame (g, boxOf (index));
+    const auto area = boxOf (index).reduced (3, 3).toFloat();
+    const auto box = (double) t.now.box;
+    const auto place = [&] (juce::int64 samples) { return area.getX() + (float) ((double) samples / box * area.getWidth()); };
+    const auto line = [&] (float x, float y, float height) { theme::fill (g, std::floor (x), y, theme::rule(), height); };
+
+    if (const auto stripe = t.now.stripe; stripe > 0 && (double) stripe / box * area.getWidth() >= 3)
+    {
+        // The same colour sounds at the same time in all channels.
+        static constexpr juce::uint32 colours[] = { 0xff3b8eea, 0xfff2a71b, 0xff2fb37c, 0xffd65db1 };
+        for (auto k = t.now.phase / stripe; k * stripe - t.now.phase < t.now.box; ++k)
+        {
+            const auto from = place (juce::jmax ((juce::int64) 0, k * stripe - t.now.phase)), to = place (juce::jmin (t.now.box, (k + 1) * stripe - t.now.phase));
+            const juce::Colour colour (colours[k % 4]);
+            g.setColour (colour.withAlpha (0.32f));
+            theme::fill (g, from, area.getY(), to - from, area.getHeight());
+            g.setColour (colour);
+            theme::fill (g, from, area.getBottom() - 2, to - from, 2);
+        }
+    }
+
+    if (! records && t.now.length < t.now.box)      // where a shorter loop begins again
+    {
+        g.setColour (theme::faint());
+        for (auto at = t.now.length - t.now.offset; at < t.now.box; at += t.now.length)
+            if (at > 0)
+                line (place (at), area.getY() - 2, area.getHeight() + 4);
+    }
+
+    const auto played = place (t.now.position), middle = area.getCentreY(), reach = area.getHeight() / 2;
+    for (size_t i = 0; i < t.bars.size(); ++i)
+        if (const auto peak = t.bars[i]; peak >= 0)
+        {
+            const auto x = area.getX() + (float) i * barWidth;
+            const auto h = juce::jmax (0.5f, reach * std::sqrt (juce::jmin (1.0f, peak)));
+            g.setColour (t.now.state == State::stopped || x > played ? theme::idle() : theme::signal());
+            theme::fill (g, x, middle - h, barWidth - 1, h * 2);
+        }
+    if (records)
+    {
+        // Over the waveform, like a staff: a line for each bar, and ticks for the beats in between.
+        const auto wide = (double) area.getWidth() / box * (double) t.now.beat;
+        const auto step = wide >= 5 ? 1 : wide * 4 >= 5 ? 4 : 16;
+        for (auto beat = (t.now.bar + t.now.beat - 1) / t.now.beat; ; ++beat)
+        {
+            const auto at = beat * t.now.beat - t.now.bar;
+            if (at >= t.now.box)
+                break;
+            if (beat % step != 0 || at <= 0)
+                continue;
+            const bool bar = beat % 4 == 0;
+            if (bar)
+            {
+                g.setColour (theme::paper());
+                theme::fill (g, std::floor (place (at)) - 1, area.getY(), theme::rule() + 2, area.getHeight());
+            }
+            g.setColour (bar ? theme::line() : theme::dim());
+            if (bar)
+                line (place (at), area.getY() - 2, area.getHeight() + 4);
+            else
+            {
+                line (place (at), area.getY() - 2, 6);
+                line (place (at), area.getBottom() - 4, 6);
+            }
+        }
+    }
+    if (t.now.stop >= 0)
+    {
+        // What is between here and the end: still to come, or cut off.
+        const auto stop = place (t.now.stop);
+        const auto from = t.now.cuts ? stop : played, to = t.now.cuts ? played : stop;
+        g.setColour (t.now.cuts ? theme::paper().withAlpha (0.65f) : theme::alert().withAlpha (0.25f));
+        if (from <= to)
+            theme::fill (g, from, area.getY(), to - from, area.getHeight());
+        else
+        {
+            theme::fill (g, from, area.getY(), area.getRight() - from, area.getHeight());
+            theme::fill (g, area.getX(), area.getY(), to - area.getX(), area.getHeight());
+        }
+        const auto x = juce::jlimit (area.getX() + 1, area.getRight() - 2, std::floor (stop));
+        g.setColour (theme::paper());
+        theme::fill (g, x - 2, area.getY(), theme::rule() + 4, area.getHeight());
+        g.setColour (theme::alert());
+        line (x, area.getY(), area.getHeight());
+        juce::Path flags;
+        const auto middleOfLine = x + theme::rule() / 2;
+        flags.addTriangle (middleOfLine - 5, area.getY() - 2, middleOfLine + 5, area.getY() - 2, middleOfLine, area.getY() + 5);
+        flags.addTriangle (middleOfLine - 5, area.getBottom() + 2, middleOfLine + 5, area.getBottom() + 2, middleOfLine, area.getBottom() - 5);
+        g.fillPath (flags);
+    }
+    if (t.now.state != State::stopped && t.now.state != State::waiting)
+    {
+        g.setColour (records ? theme::alert() : theme::ink());
+        line (juce::jmin (played, area.getRight() - 1), area.getY(), area.getHeight());
+    }
 }
 
 void LoopDisplay::paint (juce::Graphics& g)
 {
-    using State = LooperProcessor::State;
-    auto area = getLocalBounds();
-    const auto right = area.removeFromRight (82);
-    g.setColour (theme::ink());
-    theme::text (g, String (track + 1), 0, area.removeFromLeft (18), theme::fontSize, true);
-    const bool records = shown.state == State::recording || shown.state == State::waiting || shown.state == State::dubbing || shown.state == State::closing;
-    g.setColour (records ? theme::alert() : shown.state == State::playing ? theme::ink() : theme::dim());
-    theme::textRight (g, label, (float) right.getRight(), right);
+    if (tracks.empty())
+    {
+        g.setColour (theme::faint());
+        theme::frame (g, boxOf (0));
+        g.setColour (theme::dim());
+        theme::textRight (g, "empty", (float) getWidth(), boundsOf (0));
+    }
+    for (int i = 0; i < (int) tracks.size(); ++i)
+        drawTrack (g, i);
+    if (target)
+    {
+        g.setColour (theme::select());
+        theme::frame (g, getLocalBounds().withTrimmedBottom (2), true);
+    }
+}
 
-    g.setColour (records ? theme::alert() : theme::faint());
-    theme::frame (g, area.withWidth ((int) bars.size() * barWidth + 6));
-    area = area.reduced (3, 3);
-    const auto middle = (float) area.getCentreY(), reach = (float) area.getHeight() / 2;
-    const auto played = (float) area.getX() + (float) shown.position * (float) bars.size() * barWidth;
-    for (size_t i = 0; i < bars.size(); ++i)
+void LoopDisplay::hover (int slot)
+{
+    if (std::exchange (hovered, slot) != slot)
+        repaint();
+}
+
+void LoopDisplay::mouseMove (const juce::MouseEvent& e)
+{
+    const auto slot = slotAt (e.y);
+    const bool cross = slot >= 0 && removeButton (e.y / trackHeight).contains (e.getPosition());
+    setMouseCursor (slot < 0 ? juce::MouseCursor::NormalCursor : cross ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::DraggingHandCursor);
+    setTooltip (slot < 0 ? String() : cross ? "Remove this track" : "Drag it to another channel, or to the bottom of this one");
+    hover (slot);
+}
+
+void LoopDisplay::mouseDown (const juce::MouseEvent& e)
+{
+    dragging = removing = false;
+    pressed = e.mods.isPopupMenu() ? -1 : slotAt (e.y);
+    if (pressed < 0)
     {
-        const auto x = (float) area.getX() + (float) i * barWidth;
-        const auto h = juce::jmax (0.5f, reach * std::sqrt (juce::jmin (1.0f, bars[i])));
-        g.setColour (shown.state == State::stopped || x > played ? theme::idle() : theme::signal());
-        if (shown.seconds > 0)
-            theme::fill (g, x, middle - h, barWidth - 1, h * 2);
+        if (onOther)
+            onOther (e);
+        return;
     }
-    if (shown.state == State::playing || shown.state == State::dubbing)
+    removing = removeButton (e.y / trackHeight).contains (e.getPosition());
+}
+
+void LoopDisplay::mouseDrag (const juce::MouseEvent& e)
+{
+    if (pressed < 0 || removing || (! dragging && (float) e.getDistanceFromDragStart() * getApproximateScaleFactorForComponent (this) < 4))
+        return;
+    dragging = true;
+    if (onDrag)
+        onDrag (pressed, e);
+}
+
+void LoopDisplay::mouseUp (const juce::MouseEvent& e)
+{
+    const auto slot = std::exchange (pressed, -1);
+    if (slot < 0)
+        return;
+    if (std::exchange (dragging, false))
     {
-        g.setColour (theme::ink());
-        theme::fill (g, played, (float) area.getY(), theme::rule(), (float) area.getHeight());
+        if (onDrop)
+            onDrop (slot, e);
     }
+    else if (removing && slotAt (e.y) == slot && removeButton (e.y / trackHeight).contains (e.getPosition()) && onRemove)
+        onRemove (slot);
 }

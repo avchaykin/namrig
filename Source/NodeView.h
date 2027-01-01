@@ -21,11 +21,13 @@ public:
     bool isPedal() const { return board != NodeID(); }
 
     //=== Minimal form: only the name and the ports ============================
-    static constexpr int collapsedWidth = 156, portPitch = 16;
+    static constexpr int nodeSize = 36;     // a circle
+    bool isNode() const { return proc() != nullptr && proc()->kind == "node"; }
+    static constexpr int collapsedWidth = 156, portPitch = 16, squarePitch = 22, square = 20;
     void setCollapsed (bool);
     static int cardWidthFor (const Engine&, NodeID);
     static constexpr int listHeight = recordings::shown * (rowHeight + 2) + 10;      // of the last recordings
-    static int cardWidthOf (const juce::String& kind) { return kind == "looper" ? 324 : kind == "spectrum" ? 516 : cardWidth; }
+    static int cardWidthOf (const juce::String& kind) { return LooperProcessor::isKind (kind) ? 324 : kind == "spectrum" ? 516 : kind == "node" ? nodeSize : cardWidth; }
 
     //=== For pedalboards ======================================================
     static constexpr int plusSize = 24, boardMargin = 6;     // the space for a "+" along the row
@@ -59,6 +61,8 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
+    /** A looper that is higher because a channel has several tracks. */
+    bool hasGrown() const;
 
 private:
     struct Row
@@ -67,6 +71,7 @@ private:
         juce::String label;
         int gap = 0;
         int height = rowHeight;
+        bool hidden = false;
     };
 
     RigProcessor* proc() const { return app.engine.get (id); }
@@ -86,6 +91,10 @@ private:
     void refreshRecorder();
     void buildLooper();
     void refreshLooper();
+    void fitHeight();
+    /** The channel of the looper at this place, or -1. */
+    int channelAt (juce::Point<int>) const;
+    void dragTrack (int slot, LoopDisplay&, const juce::MouseEvent&, bool drop);
     void refreshSpectrum();
     void saveLoops();
     void convert (const juce::File&);
@@ -100,6 +109,8 @@ private:
     std::vector<Row> rows;
     std::vector<ParamSlider*> sliders;
     juce::Array<juce::ToggleButton*> toggles;
+    juce::TextButton* mute = nullptr;
+    void showControls();
     juce::Array<juce::TextButton*> positions;                    // of a switch
 
     juce::TextButton close, power, change, moveLeft, moveRight, direction;
@@ -112,9 +123,13 @@ private:
     std::vector<Recording> list;                                 // the last recordings
     int listGeneration = -1, listPoll = 0;
     SpectrumDisplay* spectrum = nullptr;
-    std::vector<LoopDisplay*> loops;
-    std::vector<juce::TextButton*> loopButtons, loopModes;       // by LooperProcessor::Action; by track
+    std::vector<LoopDisplay*> loops;                             // by channel
+    std::vector<size_t> loopRows;                                // where these are in `rows`
+    std::vector<juce::TextButton*> loopButtons;                  // by LooperProcessor::Action; some don't exist
+    std::unique_ptr<juce::ImageComponent> draggedTrack;
     juce::TextButton* midiButton = nullptr;
+    juce::String looperChoices;                                  // what pedals can change too
+    size_t pedalRows = 0;                                        // where the rows for the selected channel begin; 0: none
     bool assigning = false;                                      // the buttons choose what a MIDI pedal does
     juce::String midiKeys;
     std::unique_ptr<juce::FileChooser> chooser;

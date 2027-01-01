@@ -243,9 +243,9 @@ void Engine::leaveBatch()
 std::vector<std::pair<String, String>> Engine::builtInKinds()
 {
     return { { "input", "Input" }, { "output", "Output" }, { "nam", "NAM" }, { "cab", "Cab IR" },
-             { "gate", "Noise gate" }, { "split", "Split" }, { "mix2", "Mix 2" }, { "mix4", "Mix 4" },
+             { "volume", "Volume" }, { "gate", "Noise gate" }, { "node", "Node" }, { "split", "Split" }, { "mix2", "Mix 2" }, { "mix4", "Mix 4" },
              { "switchin", "Input switch" }, { "switchout", "Output switch" },
-             { "board", "Pedalboard" }, { "looper", "Looper" }, { "recorder", "Recorder" }, { "spectrum", "Spectrum" } };
+             { "board", "Pedalboard" }, { "looper1", "Looper 1ch" }, { "looper2", "Looper 2ch" }, { "looper", "Looper 4ch" }, { "recorder", "Recorder" }, { "spectrum", "Spectrum" } };
 }
 
 std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
@@ -254,12 +254,16 @@ std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
     if (kind == "output")  return std::make_unique<OutputProcessor>();
     if (kind == "nam")     return std::make_unique<NamProcessor>();
     if (kind == "cab")     return std::make_unique<CabProcessor>();
+    if (kind == "volume")  return std::make_unique<VolumeProcessor>();
     if (kind == "gate")    return std::make_unique<GateProcessor>();
+    if (kind == "node")    return std::make_unique<NodeProcessor>();
     if (kind == "split")   return std::make_unique<SplitProcessor>();
     if (kind == "mix2")    return std::make_unique<MixProcessor> (2);
     if (kind == "mix4")    return std::make_unique<MixProcessor> (4);
     if (kind == "board")   return std::make_unique<BoardProcessor>();
-    if (kind == "looper")  return std::make_unique<LooperProcessor>();
+    if (kind == "looper1") return std::make_unique<LooperProcessor> (1);
+    if (kind == "looper2") return std::make_unique<LooperProcessor> (2);
+    if (kind == "looper")  return std::make_unique<LooperProcessor> (4);
     if (kind == "spectrum") return std::make_unique<SpectrumProcessor>();
     if (kind == "recorder") return std::make_unique<RecorderProcessor>();
     if (kind == "switchin" || kind == "switchout")
@@ -421,7 +425,7 @@ bool Engine::isCollapsed (NodeID id) const
 void Engine::setCollapsed (NodeID id, bool shouldBe)
 {
     if (auto* n = graph.getNodeForId (id))
-        n->properties.set (ids::collapsed, shouldBe);
+        n->properties.set (ids::collapsed, shouldBe && get (id)->kind != "node");      // that one can't be smaller
 }
 
 // Without M, which mutes.
@@ -513,7 +517,7 @@ bool Engine::leadsTo (NodeID from, NodeID to) const
 //==============================================================================
 bool Engine::canBePedal (const RigProcessor& p)
 {
-    return p.numInPorts == 1 && p.numOutPorts == 1 && p.kind != "board" && p.kind != "recorder" && p.kind != "spectrum";
+    return p.numInPorts == 1 && p.numOutPorts == 1 && p.kind != "board" && p.kind != "recorder" && p.kind != "spectrum" && p.kind != "node";
 }
 
 std::vector<NodeID> Engine::getPedals (NodeID board) const
@@ -769,6 +773,58 @@ std::unique_ptr<RigProcessor> Engine::create (const ValueTree& t, bool withPlugi
     return p;
 }
 
+ValueTree Engine::copy (NodeID id)
+{
+    ValueTree result (ids::rig);
+    const auto all = snapshot ([=, this] (NodeID n) { return n == id || boardOf (n) == id; });
+    const auto add = [&] (NodeID n) { result.addChild (all.getChildWithProperty (ids::id, (int) n.uid).createCopy(), -1, nullptr); };
+    if (get (id) != nullptr)
+    {
+        add (id);
+        for (auto pedal : getPedals (id))
+            add (pedal);
+    }
+    return result;
+}
+
+bool Engine::isCollapsed (const ValueTree& copied) { return copied.getChild (0)[ids::collapsed]; }
+
+NodeID Engine::paste (const ValueTree& copied, Point<int> at)
+{
+    std::vector<std::unique_ptr<RigProcessor>> blocks;      // plugins may take a while to load: keep playing until they are here
+    for (const auto& t : copied)
+        blocks.push_back (create (t, true));
+    if (blocks.empty() || blocks[0] == nullptr)
+        return {};
+
+    const Batch batch (*this);
+    const auto id = addProcessor (std::move (blocks[0]), at);
+    setCollapsed (id, copied.getChild (0)[ids::collapsed]);
+    setVertical (id, copied.getChild (0)[ids::vertical]);
+    for (size_t i = 1; i < blocks.size(); ++i)
+        if (const auto pedal = addPedal (std::move (blocks[i]), id, (int) i - 1); pedal != NodeID())
+            setCollapsed (pedal, copied.getChild ((int) i)[ids::collapsed]);
+    syncBoards();
+    freeMidiKeys (id);
+    return id;
+}
+
+/** A pedal that already controls another looper keeps doing only that. */
+void Engine::freeMidiKeys (NodeID id)
+{
+    auto* looper = dynamic_cast<LooperProcessor*> (get (id));
+    if (looper == nullptr)
+        return;
+    std::set<int> used;
+    for (auto other : getNodes())
+        if (auto* l = dynamic_cast<LooperProcessor*> (get (other)); l != nullptr && l != looper)
+            for (int i = 0; i < LooperProcessor::numActions; ++i)
+                used.insert (l->keyFor (i));
+    for (int i = 0; i < LooperProcessor::numActions; ++i)
+        if (used.count (looper->keyFor (i)) > 0)
+            looper->setKey (i, -1);
+}
+
 /** Makes the graph equal to the tree. Blocks with a known id are kept and only
     updated, so undoing one change doesn't reload every plugin. */
 void Engine::restore (ValueTree rig, bool withPlugins)
@@ -922,9 +978,8 @@ void Engine::settleLoops()
 {
     if (unsettled.empty())
         return;
-    {
-        const juce::ScopedLock sl (processLock);        // the block that was being played is over, the next one is without them
-    }
+    // Inside a batch the graph still has them, so the audio thread has to wait: it is silent then anyway.
+    const juce::ScopedLock sl (processLock);
     for (auto uid : unsettled)
         if (const auto l = loops.find (uid); l != loops.end())
             LooperProcessor::settle (*l->second);

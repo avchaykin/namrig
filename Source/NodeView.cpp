@@ -228,6 +228,23 @@ void NodeView::build()
             rows.push_back ({ { { &b, 0 } }, {}, 4 });
         }
     }
+    else if (p->kind == "volume")
+    {
+        rows.push_back (one (slider ("level")));
+        mute = &make<juce::TextButton>();
+        mute->setTitle ("Mute");
+        mute->onClick = [this]
+        {
+            if (auto* q = proc())
+            {
+                app.engine.beginEdit();
+                q->param ("mute")->value = q->param ("mute")->on() ? 0.0f : 1.0f;
+                canvas.edited();
+                refresh();
+            }
+        };
+        rows.push_back ({ { { mute, 0 } }, {}, 6, 30 });
+    }
     else if (p->kind.startsWith ("mix"))
     {
         for (int i = 1; i <= p->numInPorts; ++i)
@@ -292,7 +309,7 @@ void NodeView::build()
             rows.push_back ({ { { r.name, 0 }, { r.convert, 60 } }, {}, i + 1 == recordings::shown ? 4 : 0 });
         }
     }
-    else if (p->kind == "looper")
+    else if (LooperProcessor::isKind (p->kind))
         buildLooper();
     else if (p->kind == "spectrum")
     {
@@ -302,8 +319,11 @@ void NodeView::build()
         view.setTooltip ("Spectrum: now. Spectrogram: the last seconds, the newest at the top");
         detail.setTooltip ("Fast follows quick notes, fine pitch tells low notes apart");
         rows.push_back ({ { { &view, 110 }, { &detail, 110 }, { &toggle ("freeze", "Freeze"), 0 } }, {}, 0 });
-        slider ("floor").setTooltip ("The softest sound that is shown");
-        rows.push_back ({ { { owned.getLast(), 0 } }, {}, 0 });
+        auto& colours = choice ("colours");
+        colours.setTooltip ("The colours of the spectrogram, from soft to loud");
+        auto& lowest = slider ("floor");
+        lowest.setTooltip ("The softest sound that is shown");
+        rows.push_back ({ { { &colours, 126 }, { &lowest, 0 } }, {}, 0 });
     }
     else if (p->kind == "board")
     {
@@ -316,13 +336,35 @@ void NodeView::build()
             rows.push_back (one (slider (q->id.toRawUTF8())));
     }
 
+    fitHeight();
+}
+
+void NodeView::fitHeight()
+{
+    if (isNode())
+    {
+        for (auto* c : getChildren())
+            c->setVisible (false);
+        setSize (nodeSize + overhang * 2, nodeSize);
+        return;
+    }
     int height = headerHeight + 18 + 8;         // info line
     for (auto& r : rows)
-        height += r.height + 2 + r.gap;
+        height += r.hidden ? 0 : r.height + 2 + r.gap;
     height += rowHeight + 6;                    // meter
     height += height % 2;                       // the middle is a whole pixel
+    const bool grows = height > expandedHeight && expandedHeight > 0;
     expandedHeight = height;
-    setSize (cardWidthOf (p->kind) + overhang * 2, height);
+    if (collapsed)
+        return;
+    if (getHeight() == height)
+        resized();              // the rows may have other heights, even if all together are the same
+    else
+        setSize (cardWidthOf (proc()->kind) + overhang * 2, height);
+    if (grows)
+        canvas.hasGrown (id);
+    else
+        canvas.repaint();       // its cables
 }
 
 //==============================================================================
@@ -344,6 +386,13 @@ int NodeView::cardWidthFor (const Engine& e, NodeID id)
     return boardMargin * 2 + (e.isVertical (id) ? widest + footGap + footWidth : sum);
 }
 
+/** A small switch still has its buttons: squares beside the ports. */
+void NodeView::showControls()
+{
+    for (auto* b : positions)
+        b->setVisible (true);
+}
+
 void NodeView::setCollapsed (bool shouldBe)
 {
     if (collapsed == shouldBe)
@@ -351,11 +400,12 @@ void NodeView::setCollapsed (bool shouldBe)
     collapsed = shouldBe;
     for (auto* c : getChildren())
         c->setVisible (! collapsed);
+    showControls();
 
     const auto* p = proc();
     if (collapsed && p != nullptr)
         setSize (collapsedWidth + overhang * 2,
-                 headerHeight + portPitch * (isPedal() ? 0 : juce::jmax (0, juce::jmax (p->numInPorts, p->numOutPorts) - 1)));
+                 headerHeight + (positions.isEmpty() ? portPitch : squarePitch) * (isPedal() ? 0 : juce::jmax (0, juce::jmax (p->numInPorts, p->numOutPorts) - 1)));
     else if (expandedHeight > 0)        // a board is laid out by layoutPedals
         setSize (cardWidthOf (p != nullptr ? p->kind : String()) + overhang * 2, expandedHeight);
     resized();
@@ -497,7 +547,13 @@ int NodeView::slotAt (juce::Point<int> at, NodeID except) const
 void NodeView::resized()
 {
     if (collapsed)
+    {
+        if (const auto* sw = dynamic_cast<SwitchProcessor*> (proc()))
+            for (int i = 0; i < positions.size(); ++i)
+                positions[i]->setBounds (Rectangle<int> (square, square)
+                    .withCentre ({ sw->choosesInput ? card().getX() + margin + square / 2 : card().getRight() - margin - square / 2, portOffset (sw->choosesInput, i) }));
         return;
+    }
     auto header = card().removeFromTop (headerHeight).reduced (3);
     if (! isPedal())
         header.removeFromRight (8);     // keep clear of the output port
@@ -516,10 +572,12 @@ void NodeView::resized()
     auto area = card().reduced (margin, 0).withTrimmedTop (headerHeight + 22);
     for (auto& r : rows)
     {
+        if (r.hidden)
+            continue;
         auto line = area.removeFromTop (r.height);
         area.removeFromTop (2 + r.gap);
         if (r.label.isNotEmpty())
-            line.removeFromLeft (r.label == "device" ? 56 : r.label == "click" || r.label == "snap" ? 42 : 34);
+            line.removeFromLeft (r.label == "device" ? 56 : r.label == "click" || r.label == "snap" || r.label == "live" ? 42 : 34);
 
         int fixed = 0, flexible = 0;
         for (auto& [c, w] : r.items)
@@ -671,8 +729,10 @@ void NodeView::refresh()
         for (int i = 0; i < positions.size(); ++i)
         {
             const auto key = keys.substring (i, i + 1);
-            positions[i]->setTooltip (key.isEmpty() ? String() : "Key " + key);
-            positions[i]->setButtonText ((key.isEmpty() ? String ("-") : key) + "  " + theme::shorten (neighbourAt (sw->choosesInput, i), 27));
+            const auto neighbour = neighbourAt (sw->choosesInput, i);
+            positions[i]->setTitle ("Position " + String (i + 1));
+            positions[i]->setTooltip ((collapsed ? neighbour : String()) + (key.isEmpty() ? String() : (collapsed ? "\nKey " : "Key ") + key));
+            positions[i]->setButtonText (collapsed ? (key.isEmpty() ? String (i + 1) : key) : (key.isEmpty() ? String ("-") : key) + "  " + theme::shorten (neighbour, 27));
             positions[i]->setToggleState (i == sw->position(), juce::dontSendNotification);
         }
         info = keys.isEmpty() ? String ("one at a time: click")
@@ -686,6 +746,16 @@ void NodeView::refresh()
         direction.setTooltip (vertical ? "In a column. Click for a row" : "In a row. Click for a column");
         tip = String (count) + (count == 1 ? " effect" : " effects");
         refreshFeet();
+    }
+    else if (p->kind == "node")
+        tip = "Node: copies its input to every cable that begins here.\nDrag the right side to connect, the middle to move";
+    else if (p->kind == "volume")
+    {
+        const bool muted = p->param ("mute")->on();
+        mute->setButtonText (muted ? "muted" : "mute");
+        mute->setToggleState (muted, juce::dontSendNotification);
+        mute->setTooltip (muted ? "Lets the signal through again" : "Cuts the signal off");
+        info = muted ? "the signal is cut off" : "changes the level";
     }
     else if (p->kind == "gate")
         info = "silences hum between notes";
@@ -701,6 +771,7 @@ void NodeView::refresh()
     if (collapsed)      // some of the lines above show controls
         for (auto* c : getChildren())
             c->setVisible (false);
+    showControls();
     setTooltip (error.isNotEmpty() ? error : tip);
     if (info != previousInfo || error != previousError)
         repaint();
@@ -844,7 +915,9 @@ void NodeView::refreshSpectrum()
 void NodeView::buildLooper()
 {
     using L = LooperProcessor;
-    const auto button = [this] (int action, const char* name)
+    const auto channels = dynamic_cast<L*> (proc())->channels;
+    loopButtons.assign (L::numActions, nullptr);
+    const auto button = [this] (int action, const String& name)
     {
         auto& b = make<juce::TextButton>();
         b.setTitle (name);
@@ -854,7 +927,18 @@ void NodeView::buildLooper()
             if (looper == nullptr)
                 return;
             if (! assigning)
-                looper->press (action);
+            {
+                const bool selects = action >= L::selectFirst && action < L::selectedFirst;
+                if (action == L::toggleClick || (selects && looper->param ("live")->get() > 1.5f))
+                    app.engine.beginEdit();         // selecting a channel is only a step for undo if it changes this
+                if (action == L::toggleClick)
+                {
+                    looper->switchClick();          // at once, and also without a device
+                    canvas.edited();
+                }
+                else
+                    looper->press (action);
+            }
             else if (looper->learns() == action)        // again: no MIDI for this button
             {
                 looper->learn (-1);
@@ -865,49 +949,54 @@ void NodeView::buildLooper()
             refreshLooper();
         };
         b.onStateChange = [] {};
-        loopButtons.push_back (&b);
+        loopButtons[(size_t) action] = &b;
         return &b;
     };
 
-    for (int i = 0; i < L::tracks; ++i)
+    for (int i = 0; i < channels; ++i)
     {
         const String n (i + 1);
-        loops.push_back (&make<LoopDisplay> (i));
-        rows.push_back ({ { { loops.back(), 0 } }, {}, 1, 30 });
+        // The buttons are above the tracks, or they would move away when a track is added.
+        auto* select = channels > 1 ? button (L::selects (i), "Select channel") : nullptr;
         auto* record = button (L::actionOf (i, L::record), "Record loop");
         auto* play = button (L::actionOf (i, L::play), "Play loop");
         auto* clear = button (L::actionOf (i, L::clear), "Clear loop");
-        auto& mode = make<juce::TextButton>();
-        mode.setTitle ("Overdub or overwrite");
-        mode.onClick = [this, n]
-        {
-            if (auto* p = proc())
-            {
-                app.engine.beginEdit();
-                auto& value = p->param ("mode" + n)->value;
-                value = value > 0.5f ? 0.0f : 1.0f;
-                refreshLooper();
-                canvas.edited();
-            }
-        };
-        loopModes.push_back (&mode);
-        rows.push_back ({ { { record, 0 }, { play, 0 }, { clear, 0 }, { &mode, 84 } }, {}, 0 });
-        rows.push_back ({ { { &slider (("level" + n).toRawUTF8()), 0 } }, {}, 8 });
+        auto& mode = choice (("mode" + n).toRawUTF8());
+        mode.setTooltip ("Recording again in this channel...\noverdub: adds to its lowest track\noverwrite: replaces that part of it\novertrack: makes a new track that plays along");
+        Row row { {}, {}, 0 };
+        if (select != nullptr)
+            row.items.push_back ({ select, 34 });
+        for (auto* b : { record, play, clear })
+            row.items.push_back ({ b, 0 });
+        row.items.push_back ({ &mode, 102 });
+        rows.push_back (row);
+        rows.push_back ({ { { &slider (("level" + n).toRawUTF8()), 0 } }, {}, 1 });
+        auto& display = make<LoopDisplay> (i);
+        display.onRemove = [this] (int slot) { if (auto* l = dynamic_cast<L*> (proc())) l->removeTrack (slot); };
+        display.onDrag = [this, &display] (int slot, const juce::MouseEvent& e) { dragTrack (slot, display, e, false); };
+        display.onDrop = [this, &display] (int slot, const juce::MouseEvent& e) { dragTrack (slot, display, e, true); };
+        display.onOther = [this] (const juce::MouseEvent& e) { mouseDown (e.getEventRelativeTo (this)); };
+        loops.push_back (&display);
+        loopRows.push_back (rows.size());
+        rows.push_back ({ { { &display, 0 } }, {}, 8, LoopDisplay::trackHeight });
     }
 
+    auto& live = choice ("live");
+    live.setTooltip (channels > 1 ? "Where your guitar is heard while you play: through the output of the channel whose number is selected.\nOff if it also reaches the output another way"
+                                  : "Passes your guitar on, as when nothing is recorded.\nOff if it also reaches the output another way");
+    rows.push_back ({ { { &live, 0 } }, "live", 2 });
     auto& snap = choice ("snap");
     snap.setTooltip ("Recordings begin and end at the closest beat: what was played after it is cut off.\nThe first recording starts at once, unless the click is always on");
-    auto& input = toggle ("thru", "Hear input");
-    input.setTooltip ("Passes the input on, as when nothing is recorded.\nSwitch it off if your guitar also reaches the output another way");
+    auto* clicking = button (L::toggleClick, "Click on or off");
     auto& clicks = choice ("clicks");
-    clicks.setTooltip ("From first rec: the beat and the click begin when you press rec, and stop with the loops.\nAlways: recordings join the click that is already going.\nWith a click, loops are always whole beats long");
+    clicks.setTooltip ("When the click begins.\nFrom first rec: the beat and the click begin when you press rec, and stop with the loops.\nAlways: recordings join the click that is already going.\nWith a click, loops are always whole beats long");
     auto& click = slider ("click", false);
     click.setTooltip ("How loud the click is. It leaves through port C, or with loop 1 if nothing is connected there");
-    rows.push_back ({ { { &snap, 110 }, { &input, 0 } }, "snap", 2 });
+    rows.push_back ({ { { &snap, 126 }, { clicking, 0 } }, "snap", 2 });
     rows.push_back ({ { { &clicks, 126 }, { &click, 0 } }, "click", 4 });
     auto* all = button (L::stopAll, "Stop or play all loops");
     auto& save = make<juce::TextButton> ("save wav");
-    save.setTooltip ("Saves the loops in the folder for recordings. Otherwise they are gone when NamRig is closed");
+    save.setTooltip ("Saves each track in the folder for recordings. Otherwise they are gone when NamRig is closed");
     save.onClick = [this] { saveLoops(); };
     midiButton = &make<juce::TextButton> ("midi");
     midiButton->setTitle ("MIDI control");
@@ -920,6 +1009,17 @@ void NodeView::buildLooper()
         refreshLooper();
     };
     rows.push_back ({ { { all, 0 }, { &save, 0 }, { midiButton, 60 } }, {}, 2 });
+    if (channels > 1)
+    {
+        // Only while pedals are assigned: with the mouse, each channel has its own buttons.
+        pedalRows = rows.size();
+        auto* record = button (L::onSelected (L::record), "Record in the selected channel");
+        auto* play = button (L::onSelected (L::play), "Stop or play the selected channel");
+        auto* clear = button (L::onSelected (L::clear), "Clear the selected channel");
+        auto* next = button (L::nextChannel, "Select the next channel");
+        rows.push_back ({ { { record, 0 }, { play, 0 } }, {}, 0, rowHeight, true });
+        rows.push_back ({ { { clear, 0 }, { next, 0 } }, {}, 4, rowHeight, true });
+    }
 }
 
 void NodeView::refreshLooper()
@@ -932,23 +1032,23 @@ void NodeView::refreshLooper()
         if (auto* box = dynamic_cast<juce::ComboBox*> (c))
             box->setSelectedItemIndex ((int) p->param (box->getProperties()["param"].toString())->get(), juce::dontSendNotification);
 
-    bool anySounds = false;
+    bool anySounds = false, fits = true;
     juce::String keys;
-    for (int i = 0; i < L::tracks; ++i)
+    for (int i = 0; i < p->channels; ++i)
     {
-        if (! collapsed)
-            loops[(size_t) i]->update (*p);
+        auto& display = *loops[(size_t) i];
+        display.update (*p);
+        auto& height = rows[loopRows[(size_t) i]].height;
+        fits = fits && height == display.wantedHeight();
+        height = display.wantedHeight();
         const auto state = p->show (i).state;
-        const bool replaces = p->param ("mode" + String (i + 1))->on();
+        const auto mode = (L::Mode) juce::roundToInt (p->param ("mode" + String (i + 1))->get());
         const bool records = state == L::State::recording || state == L::State::waiting || state == L::State::dubbing;
         const bool sounds = records || state == L::State::playing || state == L::State::closing;
         anySounds = anySounds || sounds;
-        loopModes[(size_t) i]->setButtonText (replaces ? "overwrite" : "overdub");
-        loopModes[(size_t) i]->setTooltip (replaces ? "Recording over this loop replaces it. Click to add to it instead"
-                                                    : "Recording over this loop adds to it. Click to replace it instead");
-        const auto set = [&] (L::Action a, const char* text, const char* tip, bool on, bool enabled)
+        const auto set = [&] (int action, const String& text, const String& tip, bool on, bool enabled)
         {
-            auto& b = *loopButtons[(size_t) L::actionOf (i, a)];
+            auto& b = *loopButtons[(size_t) action];
             if (! assigning)
             {
                 b.setButtonText (text);
@@ -958,11 +1058,23 @@ void NodeView::refreshLooper()
             b.setEnabled (assigning || enabled);
         };
         const bool empty = state == L::State::empty;
-        set (L::record, records ? "end" : empty ? "rec" : replaces ? "over" : "dub",
-             records ? "Ends the recording, and the loop goes on playing" : empty ? "Records a loop" : replaces ? "Records over the loop, in place of it" : "Records another layer", records, true);
-        set (L::play, sounds && ! records ? "stop" : records ? "stop" : "play", sounds ? "Stops this loop" : "Plays this loop", false, ! empty);
-        set (L::clear, "clear", "Empties this loop", false, ! empty);
+        set (L::actionOf (i, L::record), records ? "end" : empty || mode == L::Mode::overtrack ? "rec" : mode == L::Mode::overwrite ? "over" : "dub",
+             records ? "Ends the recording, and the loop goes on playing" : empty ? "Records a loop" : mode == L::Mode::overtrack ? "Records another track"
+                     : mode == L::Mode::overwrite ? "Records over the lowest track, in place of it" : "Records another layer on the lowest track", records, true);
+        set (L::actionOf (i, L::play), sounds ? "stop" : "play", sounds ? "Stops this channel" : "Plays this channel", false, ! empty);
+        set (L::actionOf (i, L::clear), "clear", "Removes all tracks of this channel", false, ! empty);
+        if (p->channels > 1)
+            set (L::selects (i), String (i + 1), "Your guitar goes through the output of channel " + String (i + 1), p->selectedChannel() == i, true);
     }
+    for (size_t i = pedalRows; pedalRows > 0 && i < pedalRows + 2; ++i)
+    {
+        fits = fits && rows[i].hidden != assigning;
+        rows[i].hidden = ! assigning;
+        for (auto& [c, w] : rows[i].items)
+            c->setVisible (assigning && ! collapsed);
+    }
+    if (! fits)
+        fitHeight();
     auto& all = *loopButtons[(size_t) L::stopAll];
     if (! assigning)
     {
@@ -972,17 +1084,41 @@ void NodeView::refreshLooper()
     all.setTooltip (anySounds ? "Stops all loops" : "Plays all loops");
     all.setEnabled (assigning || p->hasLoops());
 
+    auto& clicking = *loopButtons[(size_t) L::toggleClick];
+    if (! assigning)
+    {
+        clicking.setButtonText (p->clicks() ? "click on" : "click off");
+        clicking.setToggleState (p->clicks(), juce::dontSendNotification);
+    }
+    clicking.setTooltip ("Turns the click on or off");
+    const auto choices = String (p->selectedChannel()) + " " + String (p->param ("live")->get()) + " " + String ((int) p->clicks());
+    if (choices != looperChoices && looperChoices.isNotEmpty())
+        canvas.edited();        // maybe by a pedal. They are saved with the rig
+    looperChoices = choices;
+
     for (int i = 0; i < L::numActions; ++i)
     {
+        if (loopButtons[(size_t) i] == nullptr)
+            continue;
+        if (i >= L::selectedFirst && i <= L::nextChannel)
+            loopButtons[(size_t) i]->setTooltip (loopButtons[(size_t) i]->getTitle());
         const auto name = MidiFeed::nameOf (p->keyFor (i));
         keys << name << " ";
         if (assigning)
         {
             auto& b = *loopButtons[(size_t) i];
-            b.setButtonText (p->learns() == i ? "?" : name.isEmpty() ? "-" : name);
+            static constexpr const char* selected[] = { "selected rec: ", "selected stop: ", "selected clear: ", "next channel: ", "click: " };
+            const auto prefix = String (i >= L::selectedFirst ? selected[i - L::selectedFirst] : "");
+            auto key = name;
+            const auto tooLong = [&] { return (float) (prefix + key).length() * theme::cell() > (float) b.getWidth() - 4; };
+            if (tooLong())      // "n36/10", and all of it in the tooltip
+                key = key.substring (0, 1) + key.retainCharacters ("0123456789/");
+            if (tooLong())
+                key = key.upToFirstOccurrenceOf ("/", false, false);
+            b.setButtonText (prefix + (p->learns() == i ? String ("?") : key.isEmpty() ? String ("-") : key));
             b.setToggleState (p->learns() == i, juce::dontSendNotification);
         }
-        else if (name.isNotEmpty())
+        if (name.isNotEmpty())
             loopButtons[(size_t) i]->setTooltip (loopButtons[(size_t) i]->getTooltip() + " (MIDI " + name + ")");
     }
     midiButton->setToggleState (assigning, juce::dontSendNotification);
@@ -1018,6 +1154,49 @@ void NodeView::refreshLooper()
         setTooltip (error);
         repaint (card().withHeight (headerHeight + 22));
     }
+}
+
+bool NodeView::hasGrown() const
+{
+    return ! collapsed && std::any_of (loops.begin(), loops.end(), [] (auto* l) { return l->getHeight() > LoopDisplay::trackHeight; });
+}
+
+int NodeView::channelAt (juce::Point<int> at) const
+{
+    if (card().contains (at))
+        for (size_t i = 0; i < loops.size(); ++i)
+            if (at.y >= loopButtons[(size_t) LooperProcessor::actionOf ((int) i, LooperProcessor::record)]->getY() - 4 && at.y < loops[i]->getBottom() + 4)
+                return (int) i;
+    return -1;
+}
+
+void NodeView::dragTrack (int slot, LoopDisplay& from, const juce::MouseEvent& e, bool drop)
+{
+    const auto at = e.getEventRelativeTo (this).getPosition();
+    const bool back = from.getLocalBounds().contains (e.getPosition()) && from.slotAt (e.y) == slot;      // where it already is
+    const auto to = back ? -1 : channelAt (at);
+    if (! drop)
+    {
+        if (draggedTrack == nullptr)
+        {
+            draggedTrack = std::make_unique<juce::ImageComponent>();
+            const auto row = from.getLocalBounds().withHeight (LoopDisplay::trackHeight).withY (e.getMouseDownY() / LoopDisplay::trackHeight * LoopDisplay::trackHeight);
+            draggedTrack->setImage (from.createComponentSnapshot (row, true, 2.0f));
+            draggedTrack->setSize (row.getWidth(), row.getHeight());
+            draggedTrack->setInterceptsMouseClicks (false, false);
+            draggedTrack->setAlpha (0.75f);
+            addAndMakeVisible (*draggedTrack);
+        }
+        draggedTrack->setCentrePosition (from.getBounds().getCentreX(), at.y);
+    }
+    else
+    {
+        draggedTrack.reset();
+        if (auto* p = dynamic_cast<LooperProcessor*> (proc()); p != nullptr && to >= 0)
+            p->moveTrack (slot, to);
+    }
+    for (auto* l : loops)
+        l->setTarget (! drop && l->channel == to);
 }
 
 void NodeView::saveLoops()
@@ -1102,7 +1281,7 @@ int NodeView::portAt (juce::Point<int> local, bool input) const
     auto* p = proc();
     if (p == nullptr || isPedal())
         return -1;
-    int nearest = -1, best = 13;
+    int nearest = -1, best = isNode() ? 11 : 13;       // the middle of a node is for moving it
     for (int i = 0; i < (input ? p->numInPorts : p->numOutPorts); ++i)
         if (const auto d = local.getDistanceFrom ({ input ? overhang : getWidth() - overhang, portOffset (input, i) }); d < best)
         {
@@ -1122,7 +1301,7 @@ String NodeView::portLabel (bool input, int port) const
         return port == 0 ? "LR" : port == 1 ? "L" : "R";
     if (p->kind == "split")
         return port == 0 ? "A" : "B";
-    if (p->kind == "looper" && port == LooperProcessor::clickPort)
+    if (const auto* looper = dynamic_cast<const LooperProcessor*> (p); looper != nullptr && ! input && port == looper->clickPort)
         return "C";
     if (dynamic_cast<const SwitchProcessor*> (p) != nullptr)
     {
@@ -1150,15 +1329,19 @@ void NodeView::paintCollapsed (juce::Graphics& g)
     const auto* sw = dynamic_cast<SwitchProcessor*> (p);
     for (const bool input : { true, false })
     {
+        if (sw != nullptr && sw->choosesInput == input)
+        {
+            input ? text.removeFromLeft (square + 8) : text.removeFromRight (square + 8);     // its buttons
+            continue;
+        }
         int widest = 0;
         for (int i = 0; i < (input ? p->numInPorts : p->numOutPorts); ++i)
         {
             const auto label = portLabel (input, i);
             const juce::Rectangle<int> row (c.getX(), portOffset (input, i) - portPitch / 2, c.getWidth(), portPitch);
-            const bool chosen = sw != nullptr && sw->position() == i;
-            g.setColour (sw == nullptr || chosen ? ink : dim);
+            g.setColour (ink);
             if (input)
-                theme::text (g, label, (float) text.getX(), row, theme::fontSize, chosen);
+                theme::text (g, label, (float) text.getX(), row);
             else
                 theme::textRight (g, label, (float) text.getRight(), row);
             widest = juce::jmax (widest, label.length());
@@ -1184,6 +1367,19 @@ void NodeView::paint (juce::Graphics& g)
 
     const auto c = card();
     const auto f = c.toFloat().reduced (0.5f);
+    if (isNode())
+    {
+        g.setColour (theme::paper());
+        g.fillEllipse (f);
+        const auto thickness = theme::rule() * (selected ? 2.0f : 1.0f);
+        g.setColour (selected ? theme::select() : theme::line());
+        g.drawEllipse (f.reduced (thickness / 2), thickness);
+        // Filled like a port when something is connected.
+        const auto dot = f.withSizeKeepingCentre (12, 12);
+        g.setColour (canvas.isPortUsed (id, true, 0) ? theme::signal() : theme::line());
+        canvas.isPortUsed (id, true, 0) ? g.fillEllipse (dot) : g.drawEllipse (dot, theme::rule());
+        return;
+    }
     g.setColour (theme::paper());
     g.fillRoundedRectangle (f, theme::radius);
 
@@ -1378,7 +1574,7 @@ void NodeView::mouseDoubleClick (const juce::MouseEvent& e)
     if (previousPress == juce::Time() || (lastPress - previousPress).inMilliseconds() > juce::MouseEvent::getDoubleClickTimeout())
         return;
     lastPress = {};
-    if ((collapsed || e.y < headerHeight) && portAt (e.getPosition(), true) < 0 && portAt (e.getPosition(), false) < 0)
+    if (! isNode() && (collapsed || e.y < headerHeight) && portAt (e.getPosition(), true) < 0 && portAt (e.getPosition(), false) < 0)
         canvas.toggleCollapsed (id);
 }
 

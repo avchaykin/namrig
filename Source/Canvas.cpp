@@ -169,6 +169,14 @@ void Canvas::tick (double seconds)
                 if (c.src.uid == uid && carriesSignal (c))
                     repaint (pathOf (c).getBounds().expanded (3).transformedBy (transform()).getSmallestIntegerContainer().expanded (1));
     }
+
+    if (! grown.empty())
+    {
+        for (auto uid : std::exchange (grown, {}))
+            if (view (NodeID (uid)) != nullptr && app.engine.boardOf (NodeID (uid)) == NodeID())
+                pushDown (NodeID (uid));
+        sync();
+    }
 }
 
 /** Rises and falls slowly enough for neighbouring circles to look alike. */
@@ -577,6 +585,14 @@ void Canvas::makeRoomForSwitches()
     }
 }
 
+void Canvas::positionsRestored()
+{
+    sync();
+    for (auto id : app.engine.getNodes())
+        if (view (id)->hasGrown())
+            hasGrown (id);
+}
+
 /** Moves blocks down that are covered by this one, and those covered by them. */
 void Canvas::pushDown (NodeID block)
 {
@@ -681,7 +697,7 @@ void Canvas::toggleVertical (NodeID board)
 void Canvas::toggleCollapsed (NodeID id)
 {
     auto& engine = app.engine;
-    if (engine.get (id) == nullptr)
+    if (engine.get (id) == nullptr || engine.get (id)->kind == "node")
         return;
 
     engine.beginEdit();
@@ -695,7 +711,7 @@ void Canvas::toggleCollapsed (NodeID id)
 bool Canvas::fitsBoard (const String& what)
 {
     return what.startsWith ("nam:") || what.startsWith ("ir:") || what.startsWith ("plugin:")
-        || what == "block:nam" || what == "block:cab" || what == "block:gate";
+        || what == "block:nam" || what == "block:cab" || what == "block:gate" || what == "block:volume";
 }
 
 bool Canvas::addPedal (NodeID board, int slot, const String& what, NodeID replace)
@@ -703,7 +719,12 @@ bool Canvas::addPedal (NodeID board, int slot, const String& what, NodeID replac
     auto& engine = app.engine;
     if (! fitsBoard (what) || engine.get (board) == nullptr || (replace != NodeID() && engine.boardOf (replace) != board))
         return false;
-    auto p = make (what);       // a plugin may take a while to load: keep playing until it's here
+    return addPedal (board, slot, make (what), replace);        // a plugin may take a while to load: keep playing until it's here
+}
+
+bool Canvas::addPedal (NodeID board, int slot, std::unique_ptr<RigProcessor> p, NodeID replace, bool collapsed)
+{
+    auto& engine = app.engine;
     if (p == nullptr)
         return false;
 
@@ -720,6 +741,7 @@ bool Canvas::addPedal (NodeID board, int slot, const String& what, NodeID replac
             engine.remove (replace, false);
         }
         id = engine.addPedal (std::move (p), board, slot);
+        engine.setCollapsed (id, collapsed);
         makeRoom (board, before, NodeView::cardWidthFor (engine, board));
     }
     sync();
@@ -767,6 +789,50 @@ void Canvas::deleteSelection()
     }
 }
 
+void Canvas::copySelection()
+{
+    if (selectedNode != NodeID())
+        copied = app.engine.copy (selectedNode);
+}
+
+void Canvas::cutSelection()
+{
+    copySelection();
+    if (selectedNode != NodeID())
+        removeNode (selectedNode);
+}
+
+void Canvas::paste (std::optional<Point<int>> at)
+{
+    auto& engine = app.engine;
+    if (! canPaste())
+        return;
+
+    // As in addItem: with a pedal selected, effects go behind it; with a board selected, to its end.
+    const bool isBoard = dynamic_cast<BoardProcessor*> (engine.get (selectedNode)) != nullptr;
+    if (const auto board = isBoard ? selectedNode : engine.boardOf (selectedNode); ! at && board != NodeID())
+        if (const auto kind = copied.getChild (0)["kind"].toString(); kind == "plugin" || fitsBoard ("block:" + kind))
+        {
+            addPedal (board, isBoard ? (int) engine.getPedals (board).size() : engine.pedalIndex (selectedNode) + 1, engine.createFrom (copied), {}, Engine::isCollapsed (copied));
+            return;
+        }
+
+    const auto corner = toSurface ({}), opposite = toSurface ({ getWidth(), getHeight() });
+    const Point<int> original ((int) copied.getChild (0)["x"], (int) copied.getChild (0)["y"]);
+    const bool nearOriginal = ! at && ! copied.getChild (0).hasProperty ("board") && Rectangle<int> (corner, opposite).contains (original);
+    engine.beginEdit();
+    const auto id = engine.paste (copied, original);
+    if (id == NodeID())
+        return;
+    sync();
+    const auto half = Point<int> (cardWidthOf (id), view (id)->getHeight()) / 2;
+    const auto wanted = at ? *at - half : nearOriginal ? original + Point<int> (0, half.y * 2 + grid * 2) : toSurface (getLocalBounds().getCentre()) - half;
+    engine.setPosition (id, freeSpot (snapped (wanted, half.y * 2), id));
+    sync();
+    select (id);
+    edited();
+}
+
 Point<int> Canvas::snapped (Point<int> p) const
 {
     const auto snap = [] (int v) { return juce::roundToInt ((double) v / grid) * grid; };
@@ -795,8 +861,13 @@ void Canvas::showNodeMenu (NodeID id)
     juce::PopupMenu m;
     m.addItem (1, p->bypassMode == RigProcessor::Bypass::mute ? "Mute" : "Bypass", p->bypassMode != RigProcessor::Bypass::none, p->bypassed);
 
+    m.addItem (11, "Cut");
+    m.addItem (12, "Copy");
+    m.addItem (13, "Paste", canPaste());
+    m.addSeparator();
+
     const bool collapsed = app.engine.isCollapsed (id);
-    m.addItem (7, collapsed ? "Expand" : "Collapse");
+    m.addItem (7, collapsed ? "Expand" : "Collapse", p->kind != "node");
     if (p->kind == "board")
     {
         m.addItem (9, "In a row", true, ! app.engine.isVertical (id));
@@ -873,6 +944,12 @@ void Canvas::showNodeMenu (NodeID id)
         {
             const auto n = (size_t) chosen - 100;
             safe->addPedal (board, places[n].slot, items[n], places[n].replace);
+            return;
+        }
+        if (chosen >= 11 && chosen <= 13)
+        {
+            safe->select (id);
+            chosen == 11 ? safe->cutSelection() : chosen == 12 ? safe->copySelection() : safe->paste();
             return;
         }
         if (chosen == 7)
@@ -1434,6 +1511,11 @@ void Canvas::showAddMenu (Point<int> at, std::optional<Cable> into)
         menu.addItem (-1, "Remove cable");
         menu.addItem (-2, "Bent cables", true, bent);
     }
+    else if (canPaste())
+    {
+        menu.addSeparator();
+        menu.addItem (-3, "Paste");
+    }
 
     menu.showMenuAsync ({}, [safe = SafePointer<Canvas> (this), items, at, into] (int chosen)
     {
@@ -1444,6 +1526,8 @@ void Canvas::showAddMenu (Point<int> at, std::optional<Cable> into)
             if (safe->onBendCables)
                 safe->onBendCables (! safe->bent);
         }
+        else if (chosen == -3)
+            safe->paste (at);
         else if (chosen < 0)
         {
             safe->selectCable (into);
