@@ -13,6 +13,7 @@ Blocks on a canvas are joined by cables: in a line, split into parallel paths, m
 - [Send amplifiers to different outputs](#send-amplifiers-to-different-outputs)
 - [Build a pedalboard](#build-a-pedalboard)
 - [Switch sounds, guitars or outputs while playing](#switch-sounds-guitars-or-outputs-while-playing)
+- [Record what you play](#record-what-you-play)
 - [Keep a large rig clear](#keep-a-large-rig-clear)
 - [Get low latency](#get-low-latency)
 - [Look something up: blocks, cables, shortcuts](#reference) · [Solve a problem](#if-something-goes-wrong) · [Build it from source](docs/building.md)
@@ -60,7 +61,7 @@ This is what a new rig looks like: `File > New rig: one amp`.
 
 `File > New rig: two amps, left and right` puts one amplifier on each side.
 
-- **Left or right only:** connect to the `L` or `R` port of an Output block. The port on top is stereo.
+- **Left or right only:** connect to the `L` or `R` port of an Output block. The port in the middle is stereo.
 - **More outputs of the same interface:** add another Output block and choose its channels, for example 3 and 4.
 - **A second device,** such as headphones next to the interface: choose it in the Output block. It plays about 25 ms later
   than the main one. This isn't possible with ASIO.
@@ -93,6 +94,27 @@ A **Pedalboard** (in `blocks`) holds any number of effects: captures, cabinets, 
 
 Each switch has its own keys, shown on it: `1`-`4` for the first, `5`-`8` for the second, then `A`-`D`, `E`-`H` and so on.
 A switch keeps its keys when others are removed.
+
+## Record what you play
+
+![A recorder between the amplifier and the output](docs/images/recorder.png)
+
+A **Recorder** (in `blocks`) records the sound that passes through it. Put it before the output to record everything,
+or behind one amplifier to record only that one. It doesn't change the sound, and it also works at the end of a cable.
+
+1. Press `REC`, play, and press `STOP`.
+2. Press `save mp3`. The file is named after the date and time at which the recording began, such as `2027-01-01 18-30-05.mp3`.
+
+- **What did I play through?** The description (comment) of the MP3 lists the blocks that the sound went through, in order:
+  captures, plugins and their settings. If you changed something while recording, it contains both versions.
+  Of plugins, it lists the settings that differ from their defaults.
+- **Trim silence** leaves out the silence at the beginning and the end, when you save. `Below` sets what counts as silence:
+  raise it if hum is kept, lower it if soft notes are cut off. You can change it and save again.
+- **Where are the files?** In `NamRig` in your Music folder. Click the folder's name to choose another one, `show` to open it.
+- **Nothing gets lost:** while you play, the recording is written to a `.wav` file in the same folder. It stays there
+  until the take is saved as an MP3 and you record the next one, or you press `delete`.
+
+MP3s have 256 kbit/s. If a recording is too loud for an MP3, all of it is made softer instead of distorting.
 
 ## Keep a large rig clear
 
@@ -135,6 +157,7 @@ Monokai, Twilight and Dracula:
 | Pedalboard | Any number of effects in one block |
 | Split, Mix | Divide the signal into two paths, and join paths |
 | Input switch, Output switch | Choose one of four paths |
+| Recorder | Records, and saves as MP3 |
 
 ### Cables
 
@@ -148,10 +171,12 @@ A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides 
 
 | | |
 |---|---|
-| Travelling waves | The cable is a moving wave: the louder, the thicker |
+| Travelling waves | The waveform of the real sound moves along the cable, as in an audio editor |
 | Travelling circles | Dots move along the cable: the louder, the larger |
 | Solid, dashed when silent | No movement |
 | Not shown | Plain lines |
+
+`settings` > `amplitude` makes waves larger: from `x1` for loud signals to `x16` for weak ones.
 
 ![Sound as circles that travel along the cables](docs/images/circles.png)
 

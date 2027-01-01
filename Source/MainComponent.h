@@ -9,6 +9,7 @@ struct ViewOptions
     int scheme = 0;             // of theme::schemes
     bool bold = false, bentCables = false;
     Canvas::Signal signal = Canvas::Signal::waves;
+    int amplitude = 2;          // one of Canvas::amplitudes
 };
 
 /** All settings: audio input and output, and the view. Everything applies at once. */
@@ -40,7 +41,7 @@ private:
 
     AudioHost& host;
     Box box;
-    mutable juce::ComboBox driver, input, output, rate, buffer, colours, lines, cables, signal;
+    mutable juce::ComboBox driver, input, output, rate, buffer, colours, lines, cables, signal, amplitude;
     juce::TextButton done { "done" }, controlPanel { "driver settings" };
 };
 
@@ -63,6 +64,7 @@ public:
     void setBold (bool);
     void setBentCables (bool);
     void setSignalStyle (Canvas::Signal);
+    void setAmplitude (int);
     Engine& getEngine() { return engine; }
     AudioHost& getHost() { return host; }
     Library& getLibrary() { return library; }
@@ -82,7 +84,7 @@ public:
 private:
     struct EditorWindow;
     enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, remove, arrange, showAll,
-                   invert, bolder, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstScheme = 60, firstRecent = 100 };
+                   invert, bolder, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstAmplitude = 50, firstScheme = 60, firstRecent = 100 };
 
     void timerCallback() override;
     void run (int command);
@@ -94,7 +96,7 @@ private:
     bool writeRig (const juce::File&);
     void edited();
     void updateBar();
-    ViewOptions viewOptions() const { return { theme::scheme, theme::bold, canvas.hasBentCables(), canvas.getSignalStyle() }; }
+    ViewOptions viewOptions() const { return { theme::scheme, theme::bold, canvas.hasBentCables(), canvas.getSignalStyle(), canvas.getAmplitude() }; }
     void refreshPanel();
     void themeChanged();
     void activate (const juce::String& item);

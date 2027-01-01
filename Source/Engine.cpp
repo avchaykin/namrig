@@ -241,7 +241,7 @@ std::vector<std::pair<String, String>> Engine::builtInKinds()
     return { { "input", "Input" }, { "output", "Output" }, { "nam", "NAM" }, { "cab", "Cab IR" },
              { "gate", "Noise gate" }, { "split", "Split" }, { "mix2", "Mix 2" }, { "mix4", "Mix 4" },
              { "switchin", "Input switch" }, { "switchout", "Output switch" },
-             { "board", "Pedalboard" } };
+             { "board", "Pedalboard" }, { "recorder", "Recorder" } };
 }
 
 std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
@@ -255,6 +255,7 @@ std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
     if (kind == "mix2")    return std::make_unique<MixProcessor> (2);
     if (kind == "mix4")    return std::make_unique<MixProcessor> (4);
     if (kind == "board")   return std::make_unique<BoardProcessor>();
+    if (kind == "recorder") return std::make_unique<RecorderProcessor>();
     if (kind == "switchin" || kind == "switchout")
         return std::make_unique<SwitchProcessor> (kind == "switchin");
     return nullptr;
@@ -315,6 +316,13 @@ void Engine::remove (NodeID id, bool joinNeighbours)
         remove (pedal, false);
     if (onRemove)
         onRemove (id);
+    if (auto* recorder = dynamic_cast<RecorderProcessor*> (get (id)))
+    {
+        recorder->stop();       // the graph may keep the block for a while
+        takes.erase (id.uid);
+        if (const auto take = recorder->unsavedTake(); take.file != juce::File())
+            takes[id.uid] = take;
+    }
     boards.erase (id.uid);
     for (auto& [uid, pedals] : boards)
         std::erase (pedals, id);
@@ -494,7 +502,7 @@ bool Engine::leadsTo (NodeID from, NodeID to) const
 //==============================================================================
 bool Engine::canBePedal (const RigProcessor& p)
 {
-    return p.numInPorts == 1 && p.numOutPorts == 1 && p.kind != "board";
+    return p.numInPorts == 1 && p.numOutPorts == 1 && p.kind != "board" && p.kind != "recorder";
 }
 
 std::vector<NodeID> Engine::getPedals (NodeID board) const
@@ -674,7 +682,7 @@ void Engine::updateRouting()
 ValueTree Engine::snapshot (const std::function<bool (NodeID)>& heavy) const
 {
     ValueTree rig (ids::rig);
-    rig.setProperty (ids::version, 2, nullptr);      // 2: boards have a large switch for each pedal
+    rig.setProperty (ids::version, 3, nullptr);      // 2: boards have a large switch for each pedal; 3: ports are in the middle
     rig.setProperty (ids::bpm, bpm.load(), nullptr);
 
     for (auto id : getNodes())
@@ -759,6 +767,9 @@ void Engine::restore (ValueTree rig, bool withPlugins)
         else
         {
             addProcessor (create (t, withPlugins), position, id);
+            if (const auto take = takes.find (uid); take != takes.end())
+                if (auto* recorder = dynamic_cast<RecorderProcessor*> (get (id)))
+                    recorder->setTake (take->second);
         }
         setCollapsed (id, t[ids::collapsed]);
         setVertical (id, t[ids::vertical]);

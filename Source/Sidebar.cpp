@@ -160,7 +160,7 @@ void Sidebar::rebuild()
             { "input", "from interface" }, { "output", "to L / R / device" }, { "nam", "amp capture" }, { "cab", "impulse response" },
             { "gate", "remove hum" }, { "split", "1 in, 2 out" }, { "mix2", "2 in, 1 out" }, { "mix4", "4 in, 1 out" },
             { "switchin", "1 of 4 in" }, { "switchout", "1 of 4 out" },
-            { "board", "effects in a row" } };
+            { "board", "effects in a row" }, { "recorder", "saves mp3" } };
         for (auto& [kind, title] : Engine::builtInKinds())
             add ("building blocks", { title, tags.at (kind), "block:" + kind, {} });
     }

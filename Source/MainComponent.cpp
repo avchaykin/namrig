@@ -75,12 +75,15 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
     cables.addItemList ({ "straight", "bent" }, 1);
     signal.setTitle ("Signal on cables");
     signal.addItemList ({ "travelling waves", "travelling circles", "solid, dashed when silent", "not shown" }, 1);
-    for (auto* c : { &colours, &lines, &cables, &signal })
+    amplitude.setTitle ("Wave amplitude");
+    for (auto a : Canvas::amplitudes)
+        amplitude.addItem ("x" + String (a) + (a == 1 ? ", for loud signals" : a == 16 ? ", for weak signals" : ""), a);
+    for (auto* c : { &colours, &lines, &cables, &signal, &amplitude })
     {
         c->onChange = [this]
         {
             if (onView)
-                onView ({ colours.getSelectedItemIndex(), lines.getSelectedItemIndex() == 1, cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex() });
+                onView ({ colours.getSelectedItemIndex(), lines.getSelectedItemIndex() == 1, cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex(), amplitude.getSelectedId() });
         };
         box.addAndMakeVisible (c);
     }
@@ -94,6 +97,8 @@ void SettingsPanel::refresh (const ViewOptions& view)
     lines.setSelectedItemIndex (view.bold ? 1 : 0, juce::dontSendNotification);
     cables.setSelectedItemIndex (view.bentCables ? 1 : 0, juce::dontSendNotification);
     signal.setSelectedItemIndex ((int) view.signal, juce::dontSendNotification);
+    amplitude.setSelectedId (view.amplitude, juce::dontSendNotification);
+    amplitude.setEnabled (view.signal == Canvas::Signal::waves);
     refreshAudio();
 }
 
@@ -229,14 +234,14 @@ void SettingsPanel::paintBox (juce::Graphics& g)
     const auto below = audioTop + rowHeight * labels.size();
     theme::text (g, theme::shorten (box.message, 58), 20, { 0, below, width, 20 });
     theme::text (g, "Channels are chosen on the Input and Output blocks.", 20, { 0, below + 20, width, 20 });
-    section ("view", viewTop(), { "colours", "lines", "cables", "signal" });
+    section ("view", viewTop(), { "colours", "lines", "cables", "signal", "amplitude" });
 }
 
 void SettingsPanel::paint (juce::Graphics& g) { g.fillAll (theme::paper().withAlpha (0.8f)); }
 
 void SettingsPanel::resized()
 {
-    box.setBounds (getLocalBounds().withSizeKeepingCentre (460, viewTop() + rowHeight * 4 + 46));
+    box.setBounds (getLocalBounds().withSizeKeepingCentre (460, viewTop() + rowHeight * 5 + 46));
     const auto place = [] (int y, const juce::Array<juce::ComboBox*>& boxes)
     {
         for (auto* c : boxes)
@@ -246,7 +251,7 @@ void SettingsPanel::resized()
         }
     };
     place (audioTop, audioRows());
-    place (viewTop(), { &colours, &lines, &cables, &signal });
+    place (viewTop(), { &colours, &lines, &cables, &signal, &amplitude });
     controlPanel.setBounds (20, box.getHeight() - 40, 130, 24);
     done.setBounds (340, box.getHeight() - 40, 100, 24);
 }
@@ -266,7 +271,8 @@ MainComponent::MainComponent (const File& dataFolder)
       settings (std::make_unique<juce::PropertiesFile> (dataFolder.getChildFile ("NamRig.settings"), propertiesOptions())),
       catalog (dataFolder.getChildFile ("plugins.xml")),
       host (engine, *settings),
-      app { catalog, engine, host, library, [this] (NodeID id) { openEditor (id); }, [this] (const String& s) { say (s); } },
+      app { catalog, engine, host, library, [this] (NodeID id) { openEditor (id); }, [this] (const String& s) { say (s); },
+            [this] (const File& f) { RecorderProcessor::folder = f; settings->setValue ("recordings", f.getFullPathName()); } },
       canvas (app), sidebar (app), panel (host)
 {
     folder.getChildFile ("Rigs").createDirectory();
@@ -287,6 +293,9 @@ MainComponent::MainComponent (const File& dataFolder)
     engine.onRemove = [this] (NodeID id)
     {
         editors.erase (id.uid);     // an editor must go before its plugin
+        if (const auto* r = dynamic_cast<RecorderProcessor*> (engine.get (id)))
+            if (r->isRecording() || r->unsavedTake().file != File())
+                say ("The recording was kept: " + r->lastFile().getFileName() + " in " + r->lastFile().getParentDirectory().getFileName());
         canvas.nodeRemoved (id);
     };
     engine.onChange = [this] { canvas.sync(); };
@@ -302,12 +311,20 @@ MainComponent::MainComponent (const File& dataFolder)
     for (int i = 0; i < juce::numElementsInArray (Canvas::signalNames); ++i)
         if (style == Canvas::signalNames[i])
             canvas.setSignalStyle ((Canvas::Signal) i);
+    for (auto a : Canvas::amplitudes)
+        if (settings->getIntValue ("amplitude") == a)
+            canvas.setAmplitude (a);
+    if (const auto f = settings->getValue ("recordings"); File::isAbsolutePath (f))
+        RecorderProcessor::folder = File (f);
+    else if (RecorderProcessor::folder == File())
+        RecorderProcessor::folder = folder.getChildFile ("Recordings");
     panel.onView = [this] (const ViewOptions& v)
     {
         if (v.scheme != theme::scheme)                  setScheme (v.scheme);
         if (v.bold != theme::bold)                      setBold (v.bold);
         if (v.bentCables != canvas.hasBentCables())     setBentCables (v.bentCables);
         if (v.signal != canvas.getSignalStyle())        setSignalStyle (v.signal);
+        if (v.amplitude != canvas.getAmplitude())       setAmplitude (v.amplitude);
     };
     canvas.onBendCables = [this] (bool bent) { setBentCables (bent); };
     host.onMessage = [this] (const String& s) { say (s); };
@@ -414,7 +431,10 @@ void MainComponent::startAudio()
                                                   File::isAbsolutePath (rig) && File (rig).existsAsFile() ? rig : String());
 
     if (! loaded)
+    {
         newRig (0);
+        canvas.arrange();
+    }
     engine.forgetHistory();
     host.syncOutputs();
     dirty = loaded && settings->getBoolValue ("dirty");
@@ -477,6 +497,8 @@ bool MainComponent::loadRig (const juce::XmlElement& xml, bool withPlugins, cons
         return false;
     if ((int) rig["version"] < 2)
         canvas.makeRoomForSwitches();
+    if ((int) rig["version"] < 3)
+        canvas.keepPortsInPlace();
     return true;
 }
 
@@ -692,6 +714,13 @@ void MainComponent::setSignalStyle (Canvas::Signal s)
 {
     canvas.setSignalStyle (s);
     settings->setValue ("signal", Canvas::signalNames[(int) s]);
+    refreshPanel();
+}
+
+void MainComponent::setAmplitude (int a)
+{
+    canvas.setAmplitude (a);
+    settings->setValue ("amplitude", a);
     refreshPanel();
 }
 
@@ -940,6 +969,10 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const String&)
         m.addSeparator();
         const auto style = canvas.getSignalStyle();
         item (m, waves, "Signal as travelling waves", {}, true, style == Canvas::Signal::waves);
+        juce::PopupMenu sizes;
+        for (int i = 0; i < juce::numElementsInArray (Canvas::amplitudes); ++i)
+            item (sizes, firstAmplitude + i, "x" + String (Canvas::amplitudes[i]), {}, true, canvas.getAmplitude() == Canvas::amplitudes[i]);
+        m.addSubMenu ("Wave amplitude", sizes, style == Canvas::Signal::waves);
         item (m, circles, "Signal as travelling circles", {}, true, style == Canvas::Signal::circles);
         item (m, dashes, "Signal solid, silence dashed", {}, true, style == Canvas::Signal::dashes);
         item (m, plain, "Don't show signal on cables", {}, true, style == Canvas::Signal::plain);
@@ -1003,7 +1036,9 @@ void MainComponent::run (int command)
         case preferences: showSettings(); break;
         case addFolder: sidebar.addFolder(); break;
         default:
-            if (command >= firstScheme && command < firstRecent)
+            if (command >= firstAmplitude && command < firstScheme)
+                setAmplitude (Canvas::amplitudes[command - firstAmplitude]);
+            else if (command >= firstScheme && command < firstRecent)
                 setScheme (command - firstScheme);
             else if (const auto files = rigFiles(); juce::isPositiveAndBelow (command - firstRecent, files.size()))
                 whenSaved ([this, f = files[command - firstRecent]] { openRig (f); });

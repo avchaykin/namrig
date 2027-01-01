@@ -22,5 +22,6 @@ shot bold      --size 1360x420 --board --bold &
 for scheme in monokai twilight dracula; do
     shot $scheme --size 1360x500 --parallel --scheme $scheme &
 done
-shot settings  --size 1100x600 --settings &
+shot recorder  --size 1360x440 --recorder &
+shot settings  --size 1100x640 --settings &
 wait

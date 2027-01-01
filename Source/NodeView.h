@@ -11,7 +11,7 @@ class NodeView final : public juce::Component,
 public:
     static constexpr int cardWidth = 276, portRadius = 5, margin = 10, rowHeight = 20;
     /** The component is wider than the card so that ports can stick out. */
-    static constexpr int overhang = 10;
+    static constexpr int overhang = 16;
 
     /** With a board, this is a pedal: it sits inside of the board's view and has no ports. */
     NodeView (App&, Canvas&, NodeID, NodeID board = {});
@@ -28,6 +28,8 @@ public:
     static constexpr int plusSize = 24, boardMargin = 6;     // the space for a "+" along the row
     static constexpr int footWidth = 64, footHeight = 36, footGap = 6;      // the large switch of each pedal
     void layoutPedals (const std::vector<NodeView*>&);
+    /** From the top of the block to a port. Ports divide the side evenly; a single one is in the middle. */
+    int portOffset (bool input, int port) const;
     void forgetPedal (NodeView* v) { std::erase (pedals, v); }      // it is about to be deleted
     /** Where something dropped here (relative to this view) goes in the row or column. */
     int slotAt (juce::Point<int>, NodeID except = {}) const;
@@ -44,6 +46,7 @@ public:
     int portAt (juce::Point<int> local, bool input) const;           // -1: none
 
     void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;      // the ports
     void resized() override;
     /** The margins of a pedal lie over the plus buttons, and there are no ports in them. */
     bool hitTest (int x, int y) override { return ! isPedal() || card().contains (x, y); }
@@ -59,9 +62,7 @@ private:
     {
         std::vector<std::pair<juce::Component*, int>> items;     // width; 0 = fill
         juce::String label;
-        int port = -1;                                           // port at this row
         int gap = 0;
-        bool output = false;                                     // that port is an output
     };
 
     RigProcessor* proc() const { return app.engine.get (id); }
@@ -78,8 +79,9 @@ private:
     void paintCollapsed (juce::Graphics&);
     void togglePower();
     void refreshFeet();
+    void refreshRecorder();
+    void chooseRecordings();
     juce::String portLabel (bool input, int port) const;
-    int portY (bool input, int port) const;
     juce::String neighbourAt (bool input, int port) const;
 
     App& app;
@@ -95,6 +97,8 @@ private:
     juce::OwnedArray<juce::TextButton> feet;                     // under the pedals, or to their right in a column
     std::vector<NodeView*> pedals;
     juce::TextButton *fileButton = nullptr, *openButton = nullptr;
+    juce::TextButton *record = nullptr, *saveTake = nullptr, *discard = nullptr, *recordings = nullptr;
+    std::unique_ptr<juce::FileChooser> chooser;
     juce::ComboBox *device = nullptr, *left = nullptr, *right = nullptr, *size = nullptr;
     LevelMeter meter { "out" };
     juce::String info, error;

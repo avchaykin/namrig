@@ -3,6 +3,7 @@
 #include "DeviceOut.h"
 #include "NamProcessor.h"
 #include "PluginHost.h"
+#include "Recorder.h"
 
 #include <functional>
 #include <map>
@@ -176,6 +177,7 @@ private:
     NodeID deviceIn, deviceOut;
     juce::uint32 nextId = 100;
     std::vector<Cable> cables;
+    std::map<juce::uint32, RecorderProcessor::Take> takes;  // of recorders that were removed
     std::map<juce::uint32, std::vector<NodeID>> boards;     // the pedals of each board, in order
     std::vector<ExternalBus> buses;
     juce::String mainOutput;

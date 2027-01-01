@@ -36,6 +36,7 @@ NodeView* Canvas::viewAt (Point<int> p) const
 void Canvas::nodeRemoved (NodeID id)
 {
     flows.erase (id.uid);
+    std::erase_if (waves, [id] (auto& w) { return w.first.first == id.uid; });
     const auto it = views.find (id.uid);
     if (it == views.end())
         return;
@@ -141,6 +142,8 @@ void Canvas::themeChanged()
 
 void Canvas::tick (double seconds)
 {
+    tickWaves (seconds);
+
     // Loudness is stored at a steady rate, however irregular the timer is.
     const auto due = (juce::int64) std::floor (seconds * flowRate);
     const auto samples = due - flowCount > 30 || due < flowCount ? 1 : (int) (due - flowCount);
@@ -168,7 +171,7 @@ void Canvas::tick (double seconds)
     }
 }
 
-/** Rises and falls over about a wavelength, so that the wave keeps its shape. */
+/** Rises and falls slowly enough for neighbouring circles to look alike. */
 void Canvas::Flow::add (float target)
 {
     follower += (target - follower) * (target > follower ? 0.3f : 0.06f);
@@ -203,12 +206,9 @@ Rectangle<int> Canvas::movingArea() const
     Rectangle<float> area;
     for (auto& c : app.engine.getCables())
     {
-        const auto it = flows.find (c.src.uid);
-        if (it == flows.end() || it->second.still > Flow::length || ! carriesSignal (c))
-            continue;
-        const auto path = pathOf (c);       // until the last of the sound has left it
-        if ((float) (it->second.still - 5) * waveSpeed / (float) flowRate <= path.getLength())
-            area = area.getUnion (path.getBounds().expanded (waveHeight + 1));
+        const auto path = pathOf (c);
+        if (carriesSignal (c) && moves (c, path.getLength()))
+            area = area.getUnion (path.getBounds().expanded (waveHeight + 2));
     }
     return area.isEmpty() ? Rectangle<int>() : area.transformedBy (transform()).getSmallestIntegerContainer().expanded (1).getIntersection (getLocalBounds());
 }
@@ -239,15 +239,94 @@ float Canvas::loudnessAt (NodeID source, float distance) const
     return it->second.at (distance / waveSpeed * (float) flowRate - sinceNewest);
 }
 
-float Canvas::waveAt (NodeID source, float distance, float before) const
+/** Takes over what the blocks have played since the last time. */
+void Canvas::tickWaves (double seconds)
 {
-    const auto loudness = loudnessAt (source, distance);
-    if (loudness <= 0)
-        return 0;
+    const auto due = (juce::int64) std::floor (seconds * Outline::rate);
+    if (due < waveCount || due - waveCount > Outline::rate * 5)     // the first time, or after a long sleep
+    {
+        waves.clear();
+        waveCount = due;
+    }
+    for (auto& [uid, v] : views)
+    {
+        const auto* p = app.engine.get (NodeID (uid));
+        for (int port = 0; p != nullptr && port < p->numOutPorts; ++port)
+        {
+            const auto& outline = p->outlines[(size_t) port];
+            const auto [it, isNew] = waves.try_emplace ({ uid, port });
+            auto& w = it->second;
+            if (isNew)
+                w.read = outline.position();
+            outline.read (w.read, [&w] (float low, float high) { w.waiting.push_back ({ low, high }); });
 
-    const auto moved = (float) std::fmod (waveTime * waveSpeed, (double) waveLength);
-    const auto phase = (before + distance - moved) / waveLength * juce::MathConstants<float>::twoPi;
-    return loudness * (0.55f + 0.45f * std::cos (phase));     // never as thin as silence in between
+            // The clocks of audio and screen differ a little, so there is a small reserve.
+            if (const auto extra = (int) w.waiting.size() - (int) (due - waveCount) - Wave::reserve * 4; extra > 0)
+                w.waiting.erase (w.waiting.begin(), w.waiting.begin() + extra + Wave::reserve * 2);
+            w.running = w.running ? ! w.waiting.empty() : (int) w.waiting.size() >= Wave::reserve;
+
+            size_t used = 0;
+            for (auto n = waveCount + 1; n <= due; ++n)
+            {
+                const auto entry = w.running && used < w.waiting.size() ? w.waiting[used++] : Swing();
+                w.ring[(size_t) (n % Wave::length)] = entry;
+                w.still = juce::jmax (-entry.low, entry.high) > 0.0005f ? 0 : juce::jmin (w.still + 1, Wave::length);
+            }
+            w.waiting.erase (w.waiting.begin(), w.waiting.begin() + (std::ptrdiff_t) used);
+        }
+    }
+    waveCount = due;
+}
+
+/** What leaves a board comes from its last pedal. */
+const Canvas::Wave* Canvas::waveOf (NodeID source, int port) const
+{
+    if (const auto pedals = app.engine.getPedals (source); ! pedals.empty())
+        source = pedals.back();
+    const auto it = waves.find ({ source.uid, port });
+    return it != waves.end() ? &it->second : nullptr;
+}
+
+/** The entry that is at the port now: slightly late, so that it is always known already. */
+double Canvas::newestShown() const { return waveTime * Outline::rate - 2.0 * Outline::rate / flowRate; }
+
+/** Is there sound on this cable that hasn't left it yet? */
+bool Canvas::moves (const Cable& c, float length) const
+{
+    if (style == Signal::waves)
+    {
+        const auto* w = waveOf (c.src, c.srcPort);
+        return w != nullptr && w->still < Wave::length && (float) (w->still - 30) * entryLength <= length;
+    }
+    const auto it = flows.find (c.src.uid);
+    return it != flows.end() && it->second.still <= Flow::length && (float) (it->second.still - 5) * waveSpeed / (float) flowRate <= length;
+}
+
+/** Two entries are one pixel. They always stay together, so the shape doesn't flicker while it moves. */
+Canvas::Swing Canvas::drawn (const Wave& w, juce::int64 pair) const
+{
+    Swing s;
+    for (auto n = pair * 2; n < pair * 2 + 2; ++n)
+        if (n > waveCount - Wave::length && n <= waveCount)
+        {
+            const auto& entry = w.ring[(size_t) (n % Wave::length)];
+            s.low = juce::jmax (s.low, -entry.low);
+            s.high = juce::jmax (s.high, entry.high);
+        }
+    const auto scale = (float) amplitude * waveHeight;
+    // The highest part is squeezed, so that loud sound still has a shape.
+    const auto fit = [] (float v)
+    {
+        constexpr float knee = waveHeight * 0.6f, rest = waveHeight - knee;
+        return v <= knee ? v : knee + rest * std::tanh ((v - knee) / rest);
+    };
+    return { fit (s.low * scale), fit (s.high * scale) };
+}
+
+Canvas::Swing Canvas::waveAt (NodeID source, float distance, int port) const
+{
+    const auto* w = waveOf (source, port);
+    return w != nullptr ? drawn (*w, (juce::int64) std::floor ((newestShown() - distance / entryLength) / 2)) : Swing();
 }
 
 std::vector<Canvas::Circle> Canvas::circlesAlong (NodeID source, float length, float before) const
@@ -261,7 +340,7 @@ std::vector<Canvas::Circle> Canvas::circlesAlong (NodeID source, float length, f
     return circles;
 }
 
-/** The way from the start of the chain to each block, so that waves go on behind it. */
+/** The way from the start of the chain to each block, so that circles go on behind it. */
 std::map<juce::uint32, float> Canvas::waysBefore() const
 {
     std::map<juce::uint32, float> ways;
@@ -277,7 +356,7 @@ std::map<juce::uint32, float> Canvas::waysBefore() const
                 length = way (c.src) + pathOf (c).getLength() + (float) cardWidthOf (id);
                 break;
             }
-        return ways[id.uid] = std::fmod (length, waveLength);
+        return ways[id.uid] = std::fmod (length, circleGap);
     };
     for (auto& c : cables)
         way (c.src);
@@ -303,24 +382,57 @@ std::vector<Point<float>> Canvas::pointsAlong (const juce::Path& path, float ste
     return points;
 }
 
-/** The outline of a line whose thickness follows the wave. */
-juce::Path Canvas::wavePath (const juce::Path& cable, NodeID source, float before, float thickness) const
+/** A cable with the outline of the sound around it, as in an audio editor. */
+juce::Path Canvas::wavePath (const juce::Path& cable, const Wave& wave, float thickness) const
 {
-    constexpr float step = 3;
-    const auto points = pointsAlong (cable, step);
+    const auto points = pointsAlong (cable, 1);
     juce::Path outline;
     if (points.size() < 2)
         return outline;
+    const auto length = cable.getLength();
+    const auto last = (int) points.size() - 1;
+    const auto at = [&] (int i) { return points[(size_t) juce::jlimit (0, last, i)]; };
+
+    // How much the cable has turned up to each point, in either direction.
+    std::vector<float> turned (points.size(), 0.0f);
+    for (int i = 1; i <= last; ++i)
+    {
+        const auto before = at (i) - at (i - 1), after = at (i + 1) - at (i);
+        const auto cross = before.x * after.y - before.y * after.x;
+        turned[(size_t) i] = turned[(size_t) i - 1] + (i == last || std::abs (cross) < 1.0e-4f ? 0.0f : std::abs (std::atan2 (cross, before.getDotProduct (after))));
+    }
 
     std::vector<Point<float>> back;
-    for (size_t i = 0; i < points.size(); ++i)
+    const auto add = [&] (float d, Swing s)
     {
-        const auto along = points[juce::jmin (i + 1, points.size() - 1)] - points[i == 0 ? 0 : i - 1];
-        const auto half = (thickness + waveHeight * waveAt (source, (float) i * step, before)) / 2;
-        const auto side = Point<float> (-along.y, along.x) * (half / juce::jmax (0.001f, along.getDistanceFromOrigin()));
-        i == 0 ? outline.startNewSubPath (points[i] + side) : outline.lineTo (points[i] + side);
-        back.push_back (points[i] - side);
+        const auto i = juce::jmin ((int) d, last - 1);
+        const auto middle = at (i) + (at (i + 1) - at (i)) * juce::jmin (1.0f, d - (float) i);
+        const auto along = at (i + 2) - at (i - 1);
+        const auto side = Point<float> (-along.y, along.x) / juce::jmax (0.001f, along.getDistanceFromOrigin());      // below, seen from left to right
+
+        // In a tight bend, a tall wave would fold over itself.
+        constexpr int around = 7;
+        const auto turn = turned[(size_t) juce::jmin (last, i + around)] - turned[(size_t) juce::jmax (0, i - around)];
+        const auto most = juce::jmax (thickness / 2, around * 1.8f / juce::jmax (0.05f, turn));
+        const auto point = [&] (float reach) { return middle + side * juce::jmax (thickness / 2, juce::jmin (most, reach)); };
+        const auto below = point (s.low), above = middle - side * juce::jmax (thickness / 2, juce::jmin (most, s.high));
+        back.empty() ? outline.startNewSubPath (below) : outline.lineTo (below);      // isEmpty() is true until the first line
+        back.push_back (above);
+    };
+
+    // The corners of the shape belong to the sound and move with it.
+    const auto newest = newestShown();
+    auto pair = (juce::int64) std::floor (newest / 2);
+    add (0, drawn (wave, pair));
+    for (;; --pair)
+    {
+        const auto d = (float) (newest - (double) (pair * 2 + 1)) * entryLength;
+        if (d >= length)
+            break;
+        if (d > 0)
+            add (d, drawn (wave, pair));
     }
+    add (length, drawn (wave, pair));
     for (auto p = back.rbegin(); p != back.rend(); ++p)
         outline.lineTo (*p);
     outline.closeSubPath();
@@ -371,9 +483,14 @@ void Canvas::remove (NodeID id, bool joinNeighbours)
     const Engine::Batch batch (app.engine);
     const auto board = app.engine.boardOf (id);
     const auto before = NodeView::cardWidthFor (app.engine, board);
+    const auto height = board != NodeID() ? view (board)->getHeight() : 0;
     app.engine.remove (id, joinNeighbours);
     if (board != NodeID())
+    {
         makeRoom (board, before, NodeView::cardWidthFor (app.engine, board));
+        sync();
+        keepMiddle (board, height);
+    }
 }
 
 int Canvas::cardWidthOf (NodeID id) const
@@ -475,7 +592,7 @@ void Canvas::pushDown (NodeID block)
             if (other != id && other != block && engine.boardOf (other) == NodeID())
                 if (const auto a = area (other); (id != block || a.getY() >= above.getY()) && a.intersects (above))
                 {
-                    engine.setPosition (other, { a.getX(), (above.getBottom() + 24 + grid - 1) / grid * grid });
+                    engine.setPosition (other, snapped ({ a.getX(), above.getBottom() + 24 + grid / 2 }, a.getHeight()));
                     open.push_back (other);
                 }
     }
@@ -490,7 +607,55 @@ void Canvas::reshape (NodeID id, const std::function<void()>& change)
     sync();
     makeRoom (id, before, NodeView::cardWidthFor (app.engine, id), height);
     sync();
+    keepMiddle (id, height);
+    sync();
+}
+
+/** A block that changes its height does so around the middle, where its cables are. */
+void Canvas::keepMiddle (NodeID id, int heightBefore)
+{
+    auto& engine = app.engine;
+    auto at = engine.getPosition (id);
+    const auto top = at.y;
+    const auto height = view (id)->getHeight();
+    at.y += (heightBefore - height) / 2;
+
+    // Only what is below makes room.
+    for (bool moved = true; moved;)
+    {
+        moved = false;
+        for (auto other : engine.getNodes())
+            if (other != id && engine.boardOf (other) == NodeID())
+            {
+                const auto p = engine.getPosition (other);
+                const Rectangle<int> area (p.x, p.y, cardWidthOf (other), view (other)->getHeight());
+                if (p.y < top && area.intersects (Rectangle<int> (at.x, at.y, cardWidthOf (id), height)))
+                {
+                    at = snapped ({ at.x, area.getBottom() + 24 + grid / 2 }, height);
+                    moved = true;
+                }
+            }
+    }
+    engine.setPosition (id, at);
+    sync();
     pushDown (id);
+}
+
+void Canvas::keepPortsInPlace()
+{
+    sync();
+    auto& engine = app.engine;
+    std::multimap<int, NodeID> fromTop;
+    for (auto id : engine.getNodes())
+        if (engine.boardOf (id) == NodeID())
+        {
+            const auto at = engine.getPosition (id) + Point<int> (0, 13 - view (id)->getHeight() / 2);
+            engine.setPosition (id, at);
+            fromTop.insert ({ at.y, id });
+        }
+    sync();
+    for (auto& [y, id] : fromTop)
+        pushDown (id);
     sync();
 }
 
@@ -536,9 +701,11 @@ bool Canvas::addPedal (NodeID board, int slot, const String& what, NodeID replac
 
     engine.beginEdit (replace);
     NodeID id;
+    int height = 0;
     {
         const Engine::Batch batch (engine);
         const auto before = NodeView::cardWidthFor (engine, board);
+        height = view (board)->getHeight();
         if (replace != NodeID())
         {
             slot = engine.pedalIndex (replace);
@@ -547,7 +714,8 @@ bool Canvas::addPedal (NodeID board, int slot, const String& what, NodeID replac
         id = engine.addPedal (std::move (p), board, slot);
         makeRoom (board, before, NodeView::cardWidthFor (engine, board));
     }
-    pushDown (board);       // it may have become higher
+    sync();
+    keepMiddle (board, height);     // it may have become higher
     sync();
     select (id);
     edited();
@@ -597,9 +765,14 @@ Point<int> Canvas::snapped (Point<int> p) const
     return { snap (p.x), snap (p.y) };
 }
 
+Point<int> Canvas::snapped (Point<int> p, int height) const
+{
+    return snapped (p + Point<int> (0, height / 2)) - Point<int> (0, height / 2);
+}
+
 void Canvas::moveNode (NodeView& v, Point<int> topLeft)
 {
-    const auto p = snapped (topLeft + Point<int> (NodeView::overhang, 0));
+    const auto p = snapped (topLeft + Point<int> (NodeView::overhang, 0), v.getHeight());
     app.engine.setPosition (v.id, p);
     v.setTopLeftPosition (p - Point<int> (NodeView::overhang, 0));
     repaint();
@@ -762,8 +935,26 @@ juce::Path Canvas::cablePath (Point<int> from, Point<int> to) const
         return p;
     }
 
+    if (b.x > a.x && std::abs (b.y - a.y) < 1)      // no corners, which would lie on top of each other
+    {
+        juce::Path p;
+        p.startNewSubPath (a);
+        p.lineTo (b);
+        return p;
+    }
+
     std::vector<Point<float>> points { a };
     constexpr float stub = 18;
+    if (b.x >= a.x + stub * 2 && std::abs (b.y - a.y) < 21)     // too little for two round corners
+    {
+        const auto half = juce::jmin (20.0f, (b.x - a.x) / 2), middle = (a.x + b.x) / 2;
+        juce::Path p;
+        p.startNewSubPath (a);
+        p.lineTo (middle - half, a.y);
+        p.cubicTo (middle, a.y, middle, b.y, middle + half, b.y);
+        p.lineTo (b);
+        return p;
+    }
 
     if (b.x >= a.x + stub * 2)
     {
@@ -805,11 +996,11 @@ void Canvas::paintCables (juce::Graphics& g)
     };
     const auto normal = theme::bold ? 2.6f : 1.4f, thick = theme::bold ? 4.5f : 3.0f;
 
-    const auto ways = isMoving() ? waysBefore() : std::map<juce::uint32, float>();
+    const auto ways = style == Signal::circles ? waysBefore() : std::map<juce::uint32, float>();
     for (auto& c : app.engine.getCables())
     {
         const auto p = pathOf (c);
-        if (! g.clipRegionIntersects (p.getBounds().getSmallestIntegerContainer().expanded (6)))
+        if (! g.clipRegionIntersects (p.getBounds().getSmallestIntegerContainer().expanded ((int) waveHeight + 2)))
             continue;
 
         const bool strong = (selected && *selected == c) || (hovered && *hovered == c);
@@ -817,9 +1008,8 @@ void Canvas::paintCables (juce::Graphics& g)
         if (style == Signal::waves && open)
         {
             g.setColour (theme::signal());
-            const auto it = flows.find (c.src.uid);
-            if (it != flows.end() && it->second.still <= Flow::length)
-                g.fillPath (wavePath (p, c.src, ways.at (c.src.uid), strong ? thick : normal));
+            if (const auto* wave = waveOf (c.src, c.srcPort); wave != nullptr && moves (c, p.getLength()))
+                g.fillPath (wavePath (p, *wave, strong ? thick : normal));
             else
                 line (p, strong ? thick : normal);
         }
@@ -1012,7 +1202,7 @@ Point<int> Canvas::freeSpot (Point<int> wanted, NodeID ignore) const
             break;
         wanted.y = blocker->getBottom() + grid * 2;
     }
-    return snapped (wanted);
+    return snapped (wanted, size.getHeight());
 }
 
 std::unique_ptr<RigProcessor> Canvas::make (const String& what)
@@ -1071,7 +1261,10 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
     if (at)
     {
         const auto cable = cableAt (*at);
-        const auto id = create (what, snapped (*at - Point<int> (NodeView::cardWidth / 2, 13)));
+        const auto id = create (what, *at);
+        sync();
+        if (const auto* v = view (id))      // centred where it was dropped
+            engine.setPosition (id, snapped (*at - Point<int> (NodeView::cardWidth / 2, v->getHeight() / 2), v->getHeight()));
         if (cable)
             engine.insertInto (*cable, id);
         select (id);
@@ -1118,7 +1311,9 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
 
     const Engine::Batch batch (engine);
     const auto start = engine.getPosition (after);
-    const auto spot = start + Point<int> (cardWidthOf (after) + 48, 0);
+    sync();
+    const auto level = (view (after)->getHeight() - view (id)->getHeight()) / 2;       // their ports
+    const auto spot = start + Point<int> (cardWidthOf (after) + 48, level);
     std::vector<Cable> outgoing;
     if (into)
         outgoing.push_back (*into);
@@ -1146,7 +1341,7 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
             for (auto& c : outgoing)
                 follow (c.dst);
             for (auto uid : behind)
-                engine.setPosition (NodeID (uid), snapped (engine.getPosition (NodeID (uid)) + Point<int> (shift, 0)));
+                engine.setPosition (NodeID (uid), engine.getPosition (NodeID (uid)) + Point<int> ((shift + grid - 1) / grid * grid, 0));
         }
 
         const auto port = outgoing.front().srcPort;
@@ -1155,7 +1350,7 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
         engine.connect ({ after, port, id, 0 });
         for (auto& c : outgoing)
             engine.connect ({ id, 0, c.dst, c.dstPort });
-        engine.setPosition (id, snapped (spot));
+        engine.setPosition (id, snapped (spot, view (id)->getHeight()));
     }
     else
     {
@@ -1261,40 +1456,75 @@ void Canvas::arrange()
     for (auto id : nodes)
         columns[depth[id.uid]].push_back (id);
 
+    sync();
     int x = 24;
-    std::map<juce::uint32, float> centre;
+    constexpr int gap = 28;
+    std::map<juce::uint32, Point<int>> placed;
     for (auto& [column, list] : columns)
     {
         // Each block wants to sit level with the ports that feed it.
+        struct Group { std::vector<std::pair<NodeID, float>> members; float top, height; };     // with what they wish for
         std::vector<std::pair<float, NodeID>> order;
+        float below = 0;
+        std::stable_sort (list.begin(), list.end(), [&] (NodeID a, NodeID b) { return engine.getPosition (a).y < engine.getPosition (b).y; });
         for (auto id : list)
         {
             float sum = 0;
             int count = 0;
             for (auto& c : cables)
                 if (c.dst == id)
-                {
-                    sum += centre[c.src.uid] + (float) c.srcPort * 40;
-                    ++count;
-                }
-            order.push_back ({ count > 0 ? sum / (float) count : (float) engine.getPosition (id).y, id });
+                    if (const auto source = placed.find (c.src.uid); source != placed.end())
+                    {
+                        sum += (float) (source->second.y + view (c.src)->portOffset (false, c.srcPort) - view (id)->portOffset (true, c.dstPort));
+                        ++count;
+                    }
+            order.push_back ({ count > 0 ? sum / (float) count : below, id });
+            below = order.back().first + (float) (view (id)->getHeight() + gap);
         }
         std::stable_sort (order.begin(), order.end(), [] (auto& a, auto& b) { return a.first < b.first; });
 
-        int y = 24;
-        for (auto& [ignored, id] : order)
+        // Blocks that would overlap share the space around where they want to be.
+        std::vector<Group> groups;
+        for (auto& [wish, id] : order)
         {
-            engine.setPosition (id, snapped ({ x, y }));
-            const auto height = view (id) != nullptr ? view (id)->getHeight() : 180;
-            centre[id.uid] = (float) y;
-            y += height + 28;
+            groups.push_back ({ { { id, wish } }, wish, (float) view (id)->getHeight() });
+            while (groups.size() > 1 && groups[groups.size() - 2].top + groups[groups.size() - 2].height + gap > groups.back().top)
+            {
+                auto upper = groups[groups.size() - 2];
+                const auto lower = groups.back();
+                groups.resize (groups.size() - 2);
+                upper.members.insert (upper.members.end(), lower.members.begin(), lower.members.end());
+                upper.height += gap + lower.height;
+                float sum = 0, offset = 0;
+                for (auto& [member, wanted] : upper.members)
+                {
+                    sum += wanted - offset;
+                    offset += (float) (view (member)->getHeight() + gap);
+                }
+                upper.top = sum / (float) upper.members.size();
+                groups.push_back (upper);
+            }
         }
-
         int widest = 0;
-        for (auto id : list)
-            widest = juce::jmax (widest, cardWidthOf (id));
+        for (auto& group : groups)
+        {
+            auto y = group.top;
+            for (auto& [id, wanted] : group.members)
+            {
+                placed[id.uid] = snapped ({ x, juce::roundToInt (y) }, view (id)->getHeight());
+                y += (float) (view (id)->getHeight() + gap);
+                widest = juce::jmax (widest, cardWidthOf (id));
+            }
+        }
         x += widest + 60;
     }
+
+    int top = Engine::farthest;
+    for (auto& [uid, at] : placed)
+        top = juce::jmin (top, at.y);
+    const auto shift = snapped (Point<int> (0, 24 - top));
+    for (auto& [uid, at] : placed)
+        engine.setPosition (NodeID (uid), at + shift);
 
     sync();
     showAll();

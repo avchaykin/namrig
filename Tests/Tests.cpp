@@ -3,6 +3,7 @@
 
 #include "Engine.h"
 #include "Library.h"
+#include "Recorder.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -921,6 +922,225 @@ static void testPlugins()
         }
 }
 
+static void testRecorder()
+{
+    const auto folder = File::createTempFile ("recordings");
+    RecorderProcessor::folder = folder;
+    PluginCatalog catalog;
+    Engine e (catalog);
+    e.prepare (48000, 256, 2, 2);
+    const auto in = e.add ("input", {}), split = e.add ("split", {}), a = e.add ("gate", {}), b = e.addNam (model ("wavenet.nam"), {}),
+               mix = e.add ("mix2", {}), rec = e.add ("recorder", {}), out = e.add ("output", {});
+    for (auto& c : { Cable { in, 0, split, 0 }, Cable { split, 0, a, 0 }, Cable { split, 1, b, 0 }, Cable { a, 0, mix, 0 },
+                     Cable { b, 0, mix, 1 }, Cable { mix, 0, rec, 0 } })
+        e.connect (c);
+    settle (e);
+    e.get (b)->bypassed = true;
+    auto& r = *dynamic_cast<RecorderProcessor*> (e.get (rec));
+
+    // The outline is the real shape: 192 pairs a second of what left the block.
+    {
+        juce::uint32 from = e.get (in)->outlines[0].position();
+        Audio lopsided (2, 48000);
+        for (int i = 0; i < 48000; ++i)
+            for (int c = 0; c < 2; ++c)
+                lopsided.setSample (c, i, i % 200 < 20 ? 0.5f : -0.1f);
+        run (e, lopsided, 2, 256);
+        int pairs = 0, right = 0;
+        e.get (in)->outlines[0].read (from, [&] (float low, float high) { ++pairs; right += std::abs (low + 0.1f) < 0.01f && std::abs (high - 0.5f) < 0.01f ? 1 : 0; });
+        check (pairs >= 191 && pairs <= 193 && right >= pairs - 2, "the outline has the shape of the sound: " + String (right) + " of " + String (pairs));
+    }
+
+    const auto text = describeRig (e, rec);
+    std::printf ("%s\n", text.toRawUTF8());
+    check (text.contains ("1. Input: channel 1") && text.contains ("NAM \"wavenet\" (off)") && text.contains ("[from 2 B]") && text.contains ("Threshold -60")
+             && text.contains ("Mix") && text.contains ("[from 3 and 4]") && ! text.contains ("Output:"), "describes the blocks before it, with settings");
+
+    Audio sound (2, 48000 * 4);         // two seconds of a tone, one of silence before and after
+    sound.clear();
+    const auto tone = sine (2, 96000, 48000, 440, 0.4f);
+    for (int c = 0; c < 2; ++c)
+        sound.copyFrom (c, 48000, tone, c, 0, 96000);
+
+    check (! r.hasTake() && r.status() == "ready", "starts empty");
+    check (r.start (text) && r.isRecording(), "records");
+    run (e, sound, 2, 256);             // nothing is connected behind it
+    e.bpm = 90;
+    r.stop (describeRig (e, rec));
+    near (r.seconds(), 4, 0.001, "everything is recorded, also at the end of a chain");
+    const auto wav = r.lastFile();
+    check (wav.hasFileExtension ("wav") && wav.getParentDirectory() == folder && r.status() == "take of 00:04, not saved as mp3", r.status());
+
+    const auto finish = [&] { r.save(); for (int i = 0; i < 1000 && r.isSaving(); ++i) { juce::Thread::sleep (5); r.tick(); } };
+    const auto lengthOf = [] (const File& f)
+    {
+        std::unique_ptr<juce::AudioFormatReader> reader (juce::MP3AudioFormat().createReaderFor (new juce::FileInputStream (f), true));
+        return reader != nullptr ? (double) reader->lengthInSamples / reader->sampleRate : 0.0;
+    };
+    finish();
+    const auto mp3 = r.lastFile();
+    check (r.isSaved() && mp3 == wav.withFileExtension ("mp3") && mp3.existsAsFile(), r.status() + " " + r.errorText());
+    near (lengthOf (mp3), 2.35, 0.06, "without the silence");
+    {
+        juce::MemoryBlock data;
+        mp3.loadFileAsData (data);
+        const auto find = [&] (const String& s)
+        {
+            std::string bytes, all ((const char*) data.getData(), data.getSize());
+            for (auto c : s.toStdString()) { bytes += c; bytes += '\0'; }
+            return all.find (bytes) != std::string::npos;
+        };
+        check (find ("NAM \"wavenet\" (off)") && find (mp3.getFileNameWithoutExtension()) && find ("Changed while recording") && find ("90 bpm"), "the description tells the rig, also what changed");
+        juce::MemoryInputStream stream (data, false);
+        std::unique_ptr<juce::AudioFormatReader> reader (juce::MP3AudioFormat().createReaderFor (new juce::MemoryInputStream (data, false), true));
+        Audio decoded (2, 24000);
+        reader->read (&decoded, 0, 24000, 48000, true, true);
+        Audio original (2, 24000);
+        near (decoded.getMagnitude (0, 24000), 0.8, 0.08, "and it is as loud as both paths together");
+    }
+    r.param ("trim")->value = 0.0f;
+    finish();
+    near (lengthOf (mp3), 4, 0.08, "saved again with the silence");
+    check (wav.existsAsFile(), "the original stays while it may be needed");
+
+    r.param ("trim")->value = 1.0f;
+    r.start (text);
+    check (! wav.existsAsFile() && r.lastFile() != wav, "and goes with the next take");
+    Audio silence (2, 24000);
+    silence.clear();
+    run (e, silence, 2, 256);
+    r.stop();
+    finish();
+    near (lengthOf (r.lastFile()), 0.5, 0.08, "only silence: " + r.status());
+
+    // Louder than full scale, and another sample rate.
+    e.prepare (96000, 256, 2, 2);
+    r.start (text);
+    run (e, sine (2, 96000, 96000, 440, 1.9f), 2, 256);
+    e.prepare (44100, 256, 2, 2);
+    e.tick();
+    check (! r.isRecording() && r.hasTake(), r.status());
+    finish();
+    near (lengthOf (r.lastFile()), 1, 0.08, "96 kHz, clipped by nobody");
+    {
+        std::unique_ptr<juce::AudioFormatReader> reader (juce::MP3AudioFormat().createReaderFor (new juce::FileInputStream (r.lastFile()), true));
+        check (reader->sampleRate == 48000, "becomes " + String (reader->sampleRate) + " Hz");
+    }
+
+    // Removing the block must not lose what was not saved.
+    r.start (text);
+    run (e, tone, 2, 256);
+    const auto kept = r.lastFile();
+    e.remove (rec, false);
+    std::unique_ptr<juce::AudioFormatReader> reader (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (kept), true));
+    check (reader != nullptr && reader->lengthInSamples == 96000, "an unsaved take stays when the block is removed");
+    check (reader != nullptr && reader->metadataValues[juce::WavAudioFormat::riffInfoComment].contains ("wavenet"), "with its description");
+    reader.reset();
+
+    // A second save that doesn't finish before the block goes: nothing may be lost.
+    {
+        const auto id = e.add ("recorder", {});
+        e.connect ({ mix, 0, id, 0 });
+        auto& s = *dynamic_cast<RecorderProcessor*> (e.get (id));
+        s.start (text);
+        run (e, sound, 2, 256);
+        s.stop();
+        const auto original = s.lastFile();
+        const auto copy = folder.getChildFile ("copy.wav");
+        original.copyFileTo (copy);
+        s.save();
+        while (s.isSaving()) { juce::Thread::sleep (5); s.tick(); }
+        const auto trimmed = lengthOf (s.lastFile()), whole = s.seconds();
+        check (std::abs (trimmed - whole) > 0.5, "the first save is trimmed");
+        e.remove (id, false);
+
+        // The graph lets go of blocks later, so this one is not in it.
+        const auto again = folder.getChildFile ("again.wav");
+        copy.copyFileTo (again);
+        auto alone = std::make_unique<RecorderProcessor>();
+        alone->setTake ({ again, juce::Time::getCurrentTime(), text, (juce::int64) (whole * 48000), 48000 });
+        alone->save();
+        while (alone->isSaving()) { juce::Thread::sleep (5); alone->tick(); }
+        alone->param ("trim")->value = 0.0f;
+        alone->save();
+        check (! alone->isSaved() && again.existsAsFile(), "saving again needs the original");
+        alone.reset();
+        RecorderProcessor::finishSaving();
+        near (lengthOf (again.withFileExtension ("mp3")), whole, 0.1, "a save goes on after its block is gone");
+        check (! again.existsAsFile(), "and then the original goes");
+
+        // And one that fails.
+        const auto other = e.add ("recorder", {});
+        auto& f = *dynamic_cast<RecorderProcessor*> (e.get (other));
+        f.setTake ({ copy, juce::Time::getCurrentTime(), text, 48000, 48000 });
+        f.save();
+        while (f.isSaving()) { juce::Thread::sleep (5); f.tick(); }
+        copy.withFileExtension ("mp3").deleteFile();
+        copy.withFileExtension ("mp3").getChildFile ("in the way").create();
+        f.save();
+        while (f.isSaving()) { juce::Thread::sleep (5); f.tick(); }
+        check (! f.isSaved() && f.errorText().isNotEmpty(), "a failed save says so: " + f.errorText());
+        f.start (text);
+        check (copy.existsAsFile(), "and keeps the original when recording again");
+        f.stop();
+        e.remove (other, false);
+    }
+    {
+        // 8 kHz, as old headsets have.
+        const auto low = folder.getChildFile ("low.wav");
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream> (low);
+        auto writer = juce::WavAudioFormat().createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (8000).withNumChannels (2).withBitsPerSample (16));
+        writer->writeFromAudioSampleBuffer (sine (2, 80000, 8000), 0, 80000);
+        writer.reset();
+        std::unique_ptr<juce::AudioFormatReader> from (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (low), true));
+        const auto problem = writeMp3 (*from, 0, 80000, low.withFileExtension ("mp3"), {});
+        near (lengthOf (low.withFileExtension ("mp3")), 10, 0.1, "8 kHz " + problem);
+    }
+
+    // While the sound runs in another thread.
+    const auto again = e.add ("recorder", {});
+    e.connect ({ mix, 0, again, 0 });
+    e.connect ({ again, 0, out, 0 });
+    auto& q = *dynamic_cast<RecorderProcessor*> (e.get (again));
+    std::atomic<bool> playing { true };
+    std::thread audio ([&] { while (playing) { run (e, silence, 2, 256); juce::Thread::sleep (1); } });
+    bool fine = true;
+    for (int i = 0; i < 20; ++i)
+    {
+        fine = q.start (text) && fine;
+        juce::Thread::sleep (15);
+        q.stop();
+        fine = fine && q.hasTake() && q.seconds() > 0;
+    }
+    playing = false;
+    audio.join();
+    check (fine, "starts and stops while playing " + q.errorText());
+
+    // On a disk that gets full. The folder is a small one that the caller provides.
+    if (const auto small = juce::SystemStats::getEnvironmentVariable ("NAMRIG_SMALL_DISK", {}); small.isNotEmpty())
+    {
+        RecorderProcessor::folder = File (small);
+        q.start (text);
+        const auto second = sine (2, 44100, 44100);
+        int seconds = 0;
+        for (; seconds < 120 && q.isRecording(); ++seconds)
+        {
+            run (e, second, 2, 256);
+            juce::Thread::sleep (20);
+            e.tick();
+        }
+        check (! q.isRecording() && q.errorText().contains ("full") && q.seconds() > 1 && q.seconds() < seconds, "a full disk stops it: " + q.status() + ", " + q.errorText() + ", after " + String (seconds));
+    }
+
+    RecorderProcessor::folder = folder.getChildFile ("2027.txt");
+    RecorderProcessor::folder.create();
+    check (! q.start (text) && q.errorText().startsWith ("Can't write"), q.errorText());
+    if (juce::SystemStats::getEnvironmentVariable ("NAMRIG_KEEP", {}).isEmpty())
+        folder.deleteRecursively();
+    else
+        std::printf ("%s\n", folder.getFullPathName().toRawUTF8());
+}
+
 /** Plays the VST3 files named in NAMRIG_TEST_VST3 (separated by ':'), if any. */
 static void testVst3()
 {
@@ -955,7 +1175,7 @@ int main (int argc, char** argv)
     const juce::ScopedJuceInitialiser_GUI gui;
     const std::vector<std::pair<String, std::function<void()>>> suites {
         { "nam", testNam }, { "routing", testRouting }, { "state", testState }, { "drift", testDrift },
-        { "fuzz", testFuzz }, { "library", testLibrary }, { "plugins", testPlugins },
+        { "fuzz", testFuzz }, { "library", testLibrary }, { "recorder", testRecorder }, { "plugins", testPlugins },
         { "vst3", testVst3 } };
 
     for (auto& [name, test] : suites)

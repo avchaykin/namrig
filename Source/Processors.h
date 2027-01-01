@@ -4,6 +4,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -115,6 +116,36 @@ private:
 };
 
 //==============================================================================
+/** The outline of a sound: its lowest and highest values, 192 times a second. The audio
+    thread writes it, the user interface draws it. */
+class Outline
+{
+public:
+    static constexpr int rate = 192;
+
+    void prepare (double sampleRate) { perPair = sampleRate / rate; left = perPair; low = high = 0; }
+    void add (const float* l, const float* r, int n) noexcept;
+
+    juce::uint32 position() const { return count.load (std::memory_order_acquire); }
+    /** Calls use (low, high) for everything since `from`, or for what is still known of it. */
+    template <typename F> void read (juce::uint32& from, F&& use) const
+    {
+        const auto end = position();
+        if (end - from > size / 2)
+            from = end - size / 2;
+        for (; from != end; ++from)
+            use (lows[from % size].load (std::memory_order_relaxed), highs[from % size].load (std::memory_order_relaxed));
+    }
+
+private:
+    static constexpr juce::uint32 size = 1024;
+    std::array<std::atomic<float>, size> lows {}, highs {};
+    std::atomic<juce::uint32> count { 0 };
+    double perPair = 250, left = 250;
+    float low = 0, high = 0;
+};
+
+//==============================================================================
 /** Base class of every block on the canvas.
 
     A port carries a stereo pair: port p is channels 2p and 2p+1. The base class
@@ -136,6 +167,7 @@ public:
     bool isOff() const noexcept { return bypassed.load (std::memory_order_relaxed) || groupBypassed.load (std::memory_order_relaxed); }
     std::atomic<float> inPeak { 0 }, outPeak { 0 };
     std::atomic<bool> latencyChanged { false };
+    std::vector<Outline> outlines;              // of what leaves each output port
 
     std::vector<std::unique_ptr<Param>> params;
     Param* param (juce::StringRef id) const;

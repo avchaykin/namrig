@@ -40,6 +40,8 @@ public:
                          .getChildFile ("NamRig");
         if (const auto other = valueOf ("--data"); juce::File::isAbsolutePath (other))
             data = juce::File (other);
+        else
+            RecorderProcessor::folder = juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("NamRig");
         data.createDirectory();
 
         // For development: draws the window to an image, without using audio devices.
@@ -77,6 +79,7 @@ public:
     {
         window.reset();
         offscreen.reset();
+        RecorderProcessor::finishSaving();      // after the window is gone
     }
 
     void systemRequestedQuit() override { quit(); }
@@ -168,6 +171,12 @@ private:
             switchRig (m.getEngine());
         if (args.contains ("--board"))
             boardRig (m);
+        if (args.contains ("--recorder"))
+        {
+            const auto nodes = m.getEngine().getNodes();
+            m.getCanvas().select (nodes[nodes.size() - 2]);
+            m.getCanvas().addItem ("block:recorder");
+        }
         if (args.contains ("--column"))
             for (auto id : m.getEngine().getNodes())
                 if (m.getEngine().get (id)->kind == "board")
@@ -230,17 +239,19 @@ private:
             juce::Timer::callAfterDelay (900, [&m, image]
             {
                 juce::AudioBuffer<float> in (2, 512), out (2, 512);
-                const auto start = Canvas::now() - 240 / 90.0;
+                constexpr double blocks = 48000 / 512.0;     // per second
+                const auto start = Canvas::now() - 240 / blocks;
                 for (int block = 0; block < 240; ++block)
                 {
                     if (block % 3 == 0)
                     {
-                        m.getCanvas().tick (start + block / 90.0);
-                        m.getCanvas().frame (start + block / 90.0);
+                        m.getCanvas().tick (start + block / blocks);
+                        m.getCanvas().frame (start + block / blocks);
                     }
                     for (int i = 0; i < 512; ++i)
                         for (int c = 0; c < 2; ++c)
-                            in.setSample (c, i, 0.1f * (1.0f - (float) (block % 80) / 80.0f) * (float) std::sin ((block * 512 + i) * 0.0288));
+                            in.setSample (c, i, 0.3f * std::exp (-(float) ((block * 512 + i) % 13000) / 3500.0f)
+                                                    * (float) (std::sin ((block * 512 + i) * 0.0151) + 0.4 * std::sin ((block * 512 + i) * 0.0288)));
                     m.getEngine().process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
                 }
                 juce::Timer::callAfterDelay (120, [&m, image]
@@ -329,7 +340,7 @@ private:
         auto& canvas = m.getCanvas();
         const auto nodes = e.getNodes();
         e.setPosition (nodes[1], { 720, 24 });      // a long cable and one with corners
-        e.setPosition (nodes[2], { 330, 120 });
+        e.setPosition (nodes[2], { 330, 230 });
         canvas.sync();
         e.prepare (48000, 512, 2, 2);
 
@@ -354,7 +365,7 @@ private:
             if (tick >= 150 && tick % 2 == 0)
             {
                 const auto y = (tick - 150) / 2 * height;
-                g.drawImageAt (canvas.createComponentSnapshot ({ 300, 30, 750, height / 2 - 1 }, true, 2.0f), 0, y);
+                g.drawImageAt (canvas.createComponentSnapshot ({ 300, 112, 750, height / 2 - 1 }, true, 2.0f), 0, y);
             }
         }
         image.deleteFile();
@@ -462,18 +473,16 @@ private:
         const auto in = e.getNodes()[0];
         e.prepare (48000, 512, 2, 2);
 
-        juce::AudioBuffer<float> audio (2, 512), out (2, 512);
+        juce::AudioBuffer<float> audio (2, 1600), out (2, 1600);
         int sample = 0;
+        bool lopsided = false;
         double time = Canvas::now() + 100;
         const auto play = [&] (float level)     // one tick
         {
-            for (int block = 0; block < 3; ++block)
-            {
-                for (int i = 0; i < 512; ++i, ++sample)
-                    for (int c = 0; c < 2; ++c)
-                        audio.setSample (c, i, level * (float) std::sin (sample * 0.0288));
-                e.process (audio.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
-            }
+            for (int i = 0; i < 1600; ++i, ++sample)
+                for (int c = 0; c < 2; ++c)
+                    audio.setSample (c, i, lopsided ? (sample % 200 < 20 ? level : level * -0.25f) : level * (float) std::sin (sample * 0.0288));
+            e.process (audio.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 1600);
             time += 1 / 30.0;
             canvas.tick (time);
             canvas.frame (time);
@@ -481,7 +490,7 @@ private:
 
         for (int i = 0; i < 60; ++i)
             play (0);
-        check (! canvas.hasSignal (in) && canvas.waveAt (in, 0) <= 0, "silence");
+        check (! canvas.hasSignal (in) && canvas.waveAt (in, 0).high <= 0, "silence");
 
         // Weak and uneven, as when a note fades or an interface hums.
         int changes = 0;
@@ -505,67 +514,67 @@ private:
         for (int i = 0; i < 400; ++i)
             play (0);
         play (0.5f);
-        check (canvas.waveAt (in, 200) <= 0, "a note starts at the block");
         const auto front = [&]
         {
-            float d = 0;
+            float d = -1;
             for (float x = 0; x < 1000; x += 1)
-                if (canvas.waveAt (in, x) > 0.01f)
+                if (canvas.waveAt (in, x).high > 0.1f)
                     d = x;
             return d;
         };
+        check (front() < 10, "a note starts at the block");
         for (int i = 0; i < 20; ++i)
             play (0.5f);
         const auto a = front();
         for (int i = 0; i < 48; ++i)
             play (0.5f);
         const auto b = front();
-        check (std::abs (b - a - 48 * 96 / 30.0f) < 8, "and travels: " + juce::String (a) + " to " + juce::String (b));
+        check (std::abs (b - a - 48 * 96 / 30.0f) < 3, "and travels: " + juce::String (a) + " to " + juce::String (b));
 
-        const auto crest = [&]
+        // The real shape of the sound, at the chosen size.
+        juce::StringArray sizes;
+        bool right = true;
+        for (auto amplitude : Canvas::amplitudes)
         {
-            float largest = 0;
-            for (float x = 0; x < 48; x += 1)
-                largest = juce::jmax (largest, canvas.waveAt (in, x));
-            return largest;
-        };
-        const auto loud = crest();
-        for (int i = 0; i < 100; ++i)
-            play (0.01f);
-        const auto soft = crest();
-        check (loud > 0.9f && soft > 0.2f && soft < loud * 0.7f, "louder is thicker: " + juce::String (loud) + ", " + juce::String (soft));
-        float jump = 0;
-        for (int i = 0; i < 100; ++i)
-        {
-            const auto before = canvas.waveAt (in, 30);
-            play (i % 7 == 0 ? 0.002f : 0.0f);
-            jump = juce::jmax (jump, std::abs (canvas.waveAt (in, 30) - before));
+            m.setAmplitude (amplitude);
+            for (int i = 0; i < 20; ++i)
+                play (0.1f);
+            const auto swing = canvas.waveAt (in, 10);
+            const auto expected = amplitude <= 6 ? (float) amplitude : 6 + 4 * std::tanh ((amplitude - 6) / 4.0f);      // squeezed near the top
+            right = right && std::abs (swing.high - expected) < 0.05f && std::abs (swing.low - swing.high) < 0.05f;
+            sizes.add (juce::String (swing.high, 2));
         }
-        check (jump < 0.35f, "weak signals move smoothly: " + juce::String (jump));
+        check (right, "a tone at -20 dB with x1, x2, x4, x8, x16, in pixels: " + sizes.joinIntoString (", "));
+        m.setAmplitude (4);
+        lopsided = true;
+        for (int i = 0; i < 20; ++i)
+            play (0.1f);
+        lopsided = false;
+        const auto uneven2 = canvas.waveAt (in, 10);
+        check (std::abs (uneven2.high - 4) < 0.1f && std::abs (uneven2.low - 1) < 0.1f, "up and down are drawn as they are: " + juce::String (uneven2.high) + " and " + juce::String (uneven2.low));
 
-        // A wave: one smooth line that moves on as a whole, also with an uneven signal.
+        // It moves on as a whole, without gaps.
         juce::Random random (1);
-        float step = 0, moved = 0, thinnest = 1;
+        int changed = 0, looked = 0;
+        float thinnest = 99;
         for (int i = 0; i < 300; ++i)
         {
-            play ((i % 16 < 2 ? 0.5f : 0.05f) * (0.5f + 0.5f * random.nextFloat()));
+            play (0.05f + 0.15f * random.nextFloat());
             if (i < 200)
                 continue;
-            for (float x = 0; x < 400; x += 1)
-            {
-                step = juce::jmax (step, std::abs (canvas.waveAt (in, x + 1) - canvas.waveAt (in, x)));
-                thinnest = juce::jmin (thinnest, canvas.waveAt (in, x));
-            }
             std::vector<float> shape;
-            for (float x = 20; x < 300; x += 1)
-                shape.push_back (canvas.waveAt (in, x));
+            for (float x = 0.3f; x < 300; x += 1)
+            {
+                shape.push_back (canvas.waveAt (in, x).high);
+                thinnest = juce::jmin (thinnest, shape.back());
+            }
             canvas.frame (time + 1 / 60.0);        // half a tick later: 1.6 pixels further
-            for (size_t k = 0; k < shape.size(); ++k)
-                moved = juce::jmax (moved, std::abs (canvas.waveAt (in, 21.6f + (float) k) - shape[k]));
+            for (size_t k = 0; k < shape.size(); ++k, ++looked)
+                changed += std::abs (canvas.waveAt (in, 1.9f + (float) k).high - shape[k]) > 0.001f ? 1 : 0;
             canvas.frame (time);
         }
-        check (step < 0.08f && thinnest > 0.05f, "the wave has no gaps or steps: " + juce::String (step) + ", " + juce::String (thinnest));
-        check (moved < 0.002f, "and keeps its shape while it moves: " + juce::String (moved, 5));
+        check (thinnest > 1.9f, "no gaps: at least " + juce::String (thinnest) + " pixels");
+        check (changed < looked / 100, "it keeps its shape while it moves: " + juce::String (changed) + " of " + juce::String (looked) + " places differ");
 
         // Circles: evenly spaced, and each one moves on without changing its size.
         float uneven = 0, resized = 0, largest = 0, smallest = 9;
@@ -608,6 +617,34 @@ private:
                     whole = whole && canvas.movingArea().contains (canvas.getLocalPoint (v, v->portPosition (input, 0) - v->getPosition()));
                 }
         check (still && whole, "one area with all moving cables is drawn, and none in silence: " + canvas.movingArea().toString());
+
+        // And it is drawn like that: each column of pixels over the cable is as high as the sound was.
+        {
+            canvas.arrange();
+            for (int i = 0; i < 60; ++i)
+                play (i < 52 ? 0.2f : 0.05f);
+            const auto zoom = canvas.getZoom();
+            auto *from = findView (m, in), *to = findView (m, e.getNodes()[1]);
+            const auto a2 = canvas.getLocalPoint (from, (from->portPosition (false, 0) - from->getPosition()).toFloat());
+            const auto b2 = canvas.getLocalPoint (to, (to->portPosition (true, 0) - to->getPosition()).toFloat());
+            const auto picture = canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 1.0f);
+            int columns = 0, wrong = 0;
+            for (auto x = (int) a2.x + 12; x < (int) b2.x - 12; ++x, ++columns)
+            {
+                float height = 0;
+                for (int y = (int) a2.y - 25; y < (int) a2.y + 25; ++y)
+                    height += picture.getPixelAt (x, y).getBrightness();
+                float least = 99, most = 0;         // of what this column may show
+                for (float d = -2; d <= 2; d += 0.5f)
+                {
+                    const auto swing = canvas.waveAt (in, ((float) x + 0.5f - a2.x) / zoom + d);
+                    least = juce::jmin (least, (swing.low + swing.high) * zoom);
+                    most = juce::jmax (most, (swing.low + swing.high) * zoom);
+                }
+                wrong += height < least - 1 || height > most + 1 ? 1 : 0;
+            }
+            check (std::abs (a2.y - b2.y) < 1 && columns > 20 && wrong == 0, "drawn as high as the sound was: " + juce::String (columns - wrong) + " of " + juce::String (columns) + " columns");
+        }
 
         // Painting many moving cables must stay cheap.
         for (int i = 0; i < 100; ++i)
@@ -660,8 +697,8 @@ private:
             }
             return nullptr;
         };
-        auto *signal = find (m, "Signal on cables"), *shape = find (m, "Cable shape"), *colours = find (m, "Colours"), *lines = find (m, "Lines and icons");
-        const bool complete = signal != nullptr && shape != nullptr && colours != nullptr && lines != nullptr && find (m, "Input device") != nullptr && find (m, "Output device") != nullptr;
+        auto *signal = find (m, "Signal on cables"), *shape = find (m, "Cable shape"), *colours = find (m, "Colours"), *lines = find (m, "Lines and icons"), *size = find (m, "Wave amplitude");
+        const bool complete = signal != nullptr && shape != nullptr && colours != nullptr && lines != nullptr && size != nullptr && find (m, "Input device") != nullptr && find (m, "Output device") != nullptr;
         check (complete, "the panel has input, output and view");
         if (complete)
         {
@@ -672,6 +709,13 @@ private:
                 m.saveSession();
                 MainComponent next (data);
                 check ((int) canvas.getSignalStyle() == i && next.getCanvas().getSignalStyle() == canvas.getSignalStyle(), "chosen and remembered: " + signal->getText());
+            }
+            for (int i : { 4, 0, 2 })
+            {
+                size->setSelectedItemIndex (i, juce::sendNotificationSync);
+                m.saveSession();
+                MainComponent next (data);
+                check (canvas.getAmplitude() == Canvas::amplitudes[i] && next.getCanvas().getAmplitude() == Canvas::amplitudes[i], "amplitude remembered: " + size->getText());
             }
             shape->setSelectedItemIndex (1, juce::sendNotificationSync);
             colours->setSelectedItemIndex (1, juce::sendNotificationSync);
@@ -733,6 +777,155 @@ private:
                 if (! signal->getParentComponent()->getLocalBounds().contains (c->getBounds()))
                     check (false, "a control is outside of the panel");
         }
+        return failures;
+    }
+
+    /** Ports sit in the middle of the sides, or divide them evenly. */
+    static int portTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "ports: " << what << std::endl;
+        };
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        const auto crooked = [&]        // cables between single ports that are not straight
+        {
+            int n = 0;
+            for (auto& c : e.getCables())
+                if (e.get (c.src)->numOutPorts == 1 && (e.get (c.dst)->numInPorts == 1 || (e.get (c.dst)->kind == "output" && c.dstPort == 0)))
+                    n += findView (m, c.src)->portPosition (false, c.srcPort).y != findView (m, c.dst)->portPosition (true, c.dstPort).y ? 1 : 0;
+            return n;
+        };
+        const auto even = [&]
+        {
+            for (auto id : e.getNodes())
+                for (const bool input : { true, false })
+                {
+                    if (e.boardOf (id) != NodeID())
+                        continue;
+                    auto* v = findView (m, id);
+                    std::vector<int> at;
+                    for (int i = 0; i < (input ? e.get (id)->numInPorts : e.get (id)->numOutPorts); ++i)
+                        at.push_back (v->portOffset (input, i));
+                    std::sort (at.begin(), at.end());
+                    const auto h = (float) v->getHeight(), n = (float) at.size();
+                    for (size_t i = 0; i < at.size(); ++i)
+                        if (std::abs ((float) at[i] - h * ((float) i + 0.5f) / n) > 1)
+                            return false;
+                }
+            return true;
+        };
+        for (int rig = 0; rig < 5; ++rig)
+        {
+            m.newRig (rig < 3 ? rig : 0);
+            if (rig == 3)
+                boardRig (m);
+            if (rig == 4)
+                switchRig (e);
+            canvas.arrange();
+            const juce::String name = juce::StringArray { "one amp", "two amps", "left and right", "board", "switches" }[rig];
+            check (even() && (rig == 4 || crooked() == 0), name + ": evenly placed, straight cables where possible");
+            if (rig == 3)
+            {
+                canvas.toggleVertical (e.getNodes()[2]);
+                check (even() && crooked() == 0, "also in a column");
+            }
+            for (auto id : e.getNodes())
+                if (e.boardOf (id) == NodeID())
+                    canvas.toggleCollapsed (id);
+            check (even() && (rig == 4 || crooked() == 0), name + ", collapsed: still straight");
+        }
+
+        // In older rigs, cables met the blocks at their titles.
+        m.newRig (0);
+        const auto nodes = e.getNodes();
+        for (size_t i = 0; i < nodes.size(); ++i)
+            e.setPosition (nodes[i], { 24 + (int) i * 340, 24 });
+        auto rig = e.save();
+        rig.setProperty ("version", 2, nullptr);
+        check (m.loadRig (*rig.createXml(), true, {}) && crooked() == 0, "an older rig keeps its straight cables");
+        rig = e.save();
+        const auto before = e.getPosition (e.getNodes()[1]);
+        check (m.loadRig (*rig.createXml(), true, {}) && e.getPosition (e.getNodes()[1]) == before, "a new one stays as it is");
+        return failures;
+    }
+
+    /** Records with the buttons of the block. */
+    static int recorderTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "recorder: " << what << std::endl;
+        };
+        m.newRig (0);
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        canvas.arrange();
+        canvas.select (e.getNodes()[1]);
+        canvas.addItem ("block:recorder");
+        const auto id = canvas.getSelectedNode();
+        auto* r = dynamic_cast<RecorderProcessor*> (e.get (id));
+        check (r != nullptr && e.getCables().size() == 3, "joins the chain");
+        if (r == nullptr)
+            return failures;
+        const auto button = [&] (const juce::String& title) -> juce::Button&
+        {
+            for (auto* c : findView (m, id)->getChildren())
+                if (c->getTitle() == title)
+                    return *dynamic_cast<juce::Button*> (c);
+            jassertfalse;
+            return *dynamic_cast<juce::Button*> (findView (m, id)->getChildComponent (0));
+        };
+        auto &record = button ("Record"), &save = button ("Save as MP3"), &remove = button ("Delete take");
+        check (record.getButtonText() == "REC" && ! save.isEnabled() && ! remove.isEnabled(), "ready");
+        e.prepare (48000, 512, 2, 2);
+        const auto play = [&]
+        {
+            juce::AudioBuffer<float> in (2, 48000), out (2, 48000);
+            for (int i = 0; i < 48000; ++i)
+                for (int c = 0; c < 2; ++c)
+                    in.setSample (c, i, i < 12000 ? 0.0f : 0.3f * (float) std::sin (i * 0.0288));
+            e.process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 48000);
+        };
+        record.onClick();
+        check (r->isRecording() && record.getButtonText() == "STOP" && record.getToggleState() && ! save.isEnabled(), "REC starts");
+        play();
+        e.beginEdit();
+        e.undo();
+        check (r->isRecording(), "undo doesn't interrupt it");
+        record.onClick();
+        check (r->hasTake() && save.isEnabled() && remove.isEnabled() && record.getButtonText() == "REC", "STOP: " + r->status());
+        save.onClick();
+        check (! record.isEnabled() && ! save.isEnabled(), "busy while saving");
+        for (int i = 0; i < 1000 && r->isSaving(); ++i)
+        {
+            juce::Thread::sleep (5);
+            e.tick();
+        }
+        canvas.refreshNodes();
+        check (r->isSaved() && r->lastFile().existsAsFile() && record.isEnabled(), r->status() + " in " + r->lastFile().getParentDirectory().getFileName());
+        const auto mp3 = r->lastFile();
+        remove.onClick();
+        check (! r->hasTake() && mp3.existsAsFile() && mp3.getParentDirectory().findChildFiles (juce::File::findFiles, false, "*.wav").isEmpty(), "deleting the take keeps the mp3");
+        canvas.toggleCollapsed (id);
+        canvas.refreshNodes();
+        check (! record.isVisible(), "collapsed");
+
+        // Removing the block while it records, and undoing that.
+        r->start (describeRig (e, id));
+        play();
+        canvas.removeNode (id);
+        e.undo();
+        auto* again = dynamic_cast<RecorderProcessor*> (e.get (id));
+        check (again != nullptr && again->hasTake() && std::abs (again->seconds() - 1) < 0.01, "undo brings back the block with its take: " + (again != nullptr ? again->status() : juce::String()));
+        if (again != nullptr)
+            again->lastFile().deleteFile();
+        mp3.deleteFile();
         return failures;
     }
 
@@ -1364,7 +1557,7 @@ private:
                 m.getCanvas().showAll();
             }
         }
-        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
+        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + portTest (m) + recorderTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
         std::cout << failures << " failed" << std::endl;
         setApplicationReturnValue (failures > 0 ? 1 : 0);
         quit();

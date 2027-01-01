@@ -54,7 +54,7 @@ RigProcessor::RigProcessor (String kindToUse, String titleToUse, int inPorts, in
                             int hiddenIns, int hiddenOuts)
     : AudioProcessor (busesFor (inPorts * 2 + hiddenIns, outPorts * 2 + hiddenOuts)),
       kind (std::move (kindToUse)), title (std::move (titleToUse)),
-      numInPorts (inPorts), numOutPorts (outPorts), bypassMode (mode)
+      numInPorts (inPorts), numOutPorts (outPorts), bypassMode (mode), outlines ((size_t) outPorts)
 {
 }
 
@@ -137,10 +137,37 @@ void RigProcessor::prepareToPlay (double sampleRate, int maxBlock)
         dryRing.clear();
     }
 
+    for (auto& o : outlines)
+        o.prepare (sampleRate);
     dryWrite = 0;
     wet.reset (sampleRate, 0.015);
     wet.setCurrentAndTargetValue (bypassMode != Bypass::none && isOff() ? 0.0f : 1.0f);
     prepare (sampleRate, maxBlock);
+}
+
+void Outline::add (const float* l, const float* r, int n) noexcept
+{
+    for (int done = 0; done < n;)
+    {
+        const auto some = juce::jlimit (1, n - done, (int) std::ceil (left));
+        for (auto* channel : { l, r })
+        {
+            const auto range = juce::FloatVectorOperations::findMinAndMax (channel + done, some);
+            low = juce::jmin (low, range.getStart());
+            high = juce::jmax (high, range.getEnd());
+        }
+        done += some;
+        left -= some;
+        if (left <= 0)
+        {
+            const auto at = count.load (std::memory_order_relaxed);
+            lows[at % size].store (low, std::memory_order_relaxed);
+            highs[at % size].store (high, std::memory_order_relaxed);
+            count.store (at + 1, std::memory_order_release);
+            left += perPair;
+            low = high = 0;
+        }
+    }
 }
 
 static float peakOf (const AudioBuffer<float>& b, int channels)
@@ -216,6 +243,9 @@ void RigProcessor::processBlock (AudioBuffer<float>& buffer, juce::MidiBuffer&)
     }
 
     raisePeak (outPeak, peakOf (buffer, outs));
+    for (size_t port = 0; port < outlines.size(); ++port)
+        if (const auto c = (int) port * 2; c + 1 < buffer.getNumChannels())
+            outlines[port].add (buffer.getReadPointer (c), buffer.getReadPointer (c + 1), n);
 }
 
 //==============================================================================

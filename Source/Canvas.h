@@ -47,9 +47,14 @@ public:
     static constexpr const char* signalNames[] = { "waves", "circles", "dashes", "plain" };     // in the settings file
     void setSignalStyle (Signal s) { style = s; repaint(); }
     Signal getSignalStyle() const { return style; }
-    /** Thickness that the wave adds to the cables of this block, this far from it (0 to 1).
-        `before`: the way from the start of the chain to this block. */
-    float waveAt (NodeID source, float distance, float before = 0) const;
+    /** Waves are the real sound: how far it reaches to both sides of a cable, in pixels,
+        this far from the block that it comes from. */
+    struct Swing { float low = 0, high = 0; };
+    Swing waveAt (NodeID source, float distance, int port = 0) const;
+    /** How many times larger than life waves are drawn. */
+    static constexpr int amplitudes[] = { 1, 2, 4, 8, 16 };
+    void setAmplitude (int a) { amplitude = a; repaint(); }
+    int getAmplitude() const { return amplitude; }
     /** The circles that are on a cable now. Each keeps the size of the sound it left with. */
     struct Circle { float distance, radius; };
     std::vector<Circle> circlesAlong (NodeID source, float length, float before = 0) const;
@@ -111,6 +116,9 @@ private:
     juce::Point<float> origin() const { return { std::round (offset.x), std::round (offset.y) }; }      // for sharp lines
     bool carriesSignal (const Cable&) const;
     juce::Point<int> snapped (juce::Point<int>) const;
+    /** For blocks: the middle of the sides is on the grid, so that cables can be straight. */
+    juce::Point<int> snapped (juce::Point<int> topLeft, int height) const;
+    void keepMiddle (NodeID, int heightBefore);
     NodeView* view (NodeID) const;
     NodeView* viewAt (juce::Point<int>) const;
     std::unique_ptr<RigProcessor> make (const juce::String& what);
@@ -123,6 +131,8 @@ private:
 public:
     /** Boards in rigs from before version 2 were smaller. */
     void makeRoomForSwitches();
+    /** Before version 3, cables met the blocks at their titles. Keeps straight cables straight. */
+    void keepPortsInPlace();
 private:
     void reshape (NodeID, const std::function<void()>& change);
     void remove (NodeID, bool joinNeighbours);
@@ -132,7 +142,7 @@ private:
     App& app;
     std::map<juce::uint32, std::unique_ptr<NodeView>> views;
 
-    /** How loud a block was recently: this travels along its cables with the wave. */
+    /** How loud a block was recently: this travels along its cables with the circles. */
     struct Flow
     {
         static constexpr int length = 4000;     // enough for a cable of 12000 pixels
@@ -146,17 +156,38 @@ private:
     std::map<juce::uint32, Flow> flows;         // by source block
     Signal style = Signal::waves;
 
-    static constexpr float waveSpeed = 96, waveLength = 48, waveHeight = 6;     // pixels, per second
+    /** The outline of what left a port recently. Entry n belongs to the time n / Outline::rate. */
+    struct Wave
+    {
+        static constexpr int length = 24000;    // enough for a cable of 12000 pixels
+        static constexpr int reserve = 20;      // audio arrives in lumps, and waves must not stop for them
+        std::vector<Swing> ring { (size_t) length };
+        std::vector<Swing> waiting;
+        juce::uint32 read = 0;
+        bool running = false;
+        int still = length;                     // entries since there was something to see
+    };
+    std::map<std::pair<juce::uint32, int>, Wave> waves;     // by source block and port
+    juce::int64 waveCount = 0;                  // the newest entry in all of them
+    int amplitude = 2;
+    void tickWaves (double seconds);
+    const Wave* waveOf (NodeID source, int port) const;
+    double newestShown() const;
+    bool moves (const Cable&, float length) const;
+    Swing drawn (const Wave&, juce::int64 pair) const;
+
+    static constexpr float waveSpeed = 96, waveHeight = 10;     // pixels per second, pixels at most
+    static constexpr float entryLength = waveSpeed / (float) Outline::rate;
     static constexpr double flowRate = 30;      // samples of loudness per second
     juce::int64 flowCount = 0;                  // the time of the newest one
     double waveTime = 0, paintStarted = 0, paintTime = 0;
     juce::VBlankAttachment screen { this, [this] { frame (now()); } };
-    static constexpr float circleGap = waveLength / 2;
+    static constexpr float circleGap = 24;
     bool isMoving() const { return style == Signal::waves || style == Signal::circles; }
     float loudnessAt (NodeID source, float distance) const;
     std::map<juce::uint32, float> waysBefore() const;
     static std::vector<juce::Point<float>> pointsAlong (const juce::Path&, float step);
-    juce::Path wavePath (const juce::Path&, NodeID source, float before, float thickness) const;
+    juce::Path wavePath (const juce::Path&, const Wave&, float thickness) const;
 
     NodeID selectedNode;
     std::optional<Cable> selected, hovered;
