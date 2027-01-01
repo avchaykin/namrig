@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Player.h"
 #include "DeviceOut.h"
 #include "Looper.h"
 #include "NamProcessor.h"
@@ -52,6 +53,12 @@ public:
 
     void setExternalBuses (std::vector<ExternalBus>);
     void setMainOutputName (const juce::String&);   // outputs naming this device use the main one
+
+    /** Recordings are added behind the graph, so that no recorder hears them, and before the limiters. */
+    Player player;
+    NodeID playerOutput;            // plays through the channels of this output block
+    /** Call when something about that block may have changed. False if it can't be heard. */
+    bool routePlayer();
 
     std::atomic<bool> muted { false };
     std::atomic<double> bpm { 120.0 };
@@ -158,6 +165,8 @@ private:
     juce::ValueTree snapshot (const std::function<bool (NodeID)>& heavy) const;
     void restore (juce::ValueTree, bool withPlugins);
     void updateRouting();
+    /** Where the channels of its device are among all outputs: the first, and how many. */
+    std::pair<int, int> channelsOf (const OutputProcessor&) const;
     bool leadsTo (NodeID from, NodeID to) const;
     void prepareGraph();
     void enterBatch();

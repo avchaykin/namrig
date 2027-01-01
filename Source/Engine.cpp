@@ -50,6 +50,8 @@ void Engine::prepareGraph()
         static_cast<Graph::AudioGraphIOProcessor*> (graph.getNodeForId (id)->getProcessor())->setParentGraph (&graph);
 
     updateRouting();
+    if (! routePlayer())
+        player.setOutput (-1, -1, 0);       // its channels may belong to another device now
     buffer.setSize (juce::jmax (1, mainIns, outs), blockSize);
     midi.ensureSize (256);
     graph.prepareToPlay (sampleRate, blockSize);
@@ -169,6 +171,7 @@ void Engine::process (const float* const* in, int numIn, float* const* out, int 
             end = g;
         }
         level = end;
+        player.add (block.getArrayOfWritePointers(), block.getNumChannels(), n, sampleRate);
 
         mainLimiter.process (block.getArrayOfWritePointers(), mainOuts, n, limiterRelease);
         for (int c = 0; c < juce::jmin (numOut, mainOuts); ++c)
@@ -653,26 +656,7 @@ void Engine::updateRouting()
         }
         else if (auto* out = dynamic_cast<OutputProcessor*> (p))
         {
-            int first = 0, count = 0;
-
-            if (out->device.isEmpty() || out->device == mainOutput)
-            {
-                count = mainOuts;
-            }
-            else
-            {
-                auto offset = mainOuts;
-                for (auto& b : buses)
-                {
-                    if (b.device == out->device)
-                    {
-                        first = offset;
-                        count = b.channels;
-                    }
-                    offset += b.channels;
-                }
-            }
-
+            const auto [first, count] = channelsOf (*out);
             if (juce::isPositiveAndBelow (out->left, count))    wanted.push_back ({ { id, 0 }, { deviceOut, first + out->left } });
             if (juce::isPositiveAndBelow (out->right, count))   wanted.push_back ({ { id, 1 }, { deviceOut, first + out->right } });
         }
@@ -696,6 +680,34 @@ void Engine::updateRouting()
 
     for (auto& c : wanted)
         graph.addConnection (c, UK::none);      // does nothing if it exists already
+    routePlayer();
+}
+
+std::pair<int, int> Engine::channelsOf (const OutputProcessor& out) const
+{
+    if (out.device.isEmpty() || out.device == mainOutput)
+        return { 0, mainOuts };
+    auto first = mainOuts;
+    for (auto& b : buses)
+    {
+        if (b.device == out.device)
+            return { first, b.channels };
+        first += b.channels;
+    }
+    return { 0, 0 };
+}
+
+bool Engine::routePlayer()
+{
+    const auto* out = dynamic_cast<const OutputProcessor*> (get (playerOutput));
+    if (out == nullptr || out->bypassed)
+        return false;
+    const auto [first, count] = channelsOf (*out);
+    const auto left = juce::isPositiveAndBelow (out->left, count) ? first + out->left : -1;
+    const auto right = juce::isPositiveAndBelow (out->right, count) ? first + out->right : -1;
+    player.setOutput (left, right, juce::Decibels::decibelsToGain (out->param ("level")->get(), out->param ("level")->min),
+                      out->param ("mono")->on());
+    return left >= 0 || right >= 0;
 }
 
 //==============================================================================

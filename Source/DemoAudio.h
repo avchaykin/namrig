@@ -10,6 +10,12 @@ public:
 
     juce::StringArray connected { "USB interface", "Headphones" };     // the first one is the default
     void changed() { callDeviceChangeListeners(); }
+    /** What a real device does by itself: asks for the next sound. */
+    static void run (juce::AudioIODevice& d, const float* const* in, int ins, float* const* out, int outs, int n)
+    {
+        if (auto* c = static_cast<Device&> (d).callback)
+            c->audioDeviceIOCallbackWithContext (in, ins, out, outs, n, {});
+    }
 
     void scanForDevices() override {}
     juce::StringArray getDeviceNames (bool) const override { return connected; }

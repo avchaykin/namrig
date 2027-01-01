@@ -43,6 +43,7 @@ void AudioHost::watchDevices()
     {
         lost = true;
         engine.muted = true;
+        engine.player.stop();
         lastError = "Not connected: " + (ins.contains (wanted.inputDeviceName) || wanted.inputDeviceName.isEmpty()
                                              ? wanted.outputDeviceName : wanted.inputDeviceName);
         if (onMessage)
@@ -67,8 +68,46 @@ void AudioHost::watchDevices()
         devicesAtLastAttempt.clear();
 }
 
+String AudioHost::play (const juce::File& file)
+{
+    if (device() == nullptr || lost)
+        return "No audio device is connected";
+    engine.player.stop();
+    bool any = false, heard = false;
+    for (auto id : engine.getNodes())
+        if (dynamic_cast<OutputProcessor*> (engine.get (id)) != nullptr && ! heard)
+        {
+            any = true;
+            engine.playerOutput = id;
+            heard = engine.routePlayer();
+        }
+    if (! heard)
+        return any ? "The Output block is muted or not connected" : "Recordings play through an Output block. Add one first";
+    wasMuted = engine.muted;        // that silences the guitar, not this
+    playsOn = device()->getName();
+    return engine.player.play (file, engine.getSampleRate());
+}
+
+void AudioHost::updatePlayer()
+{
+    engine.player.tick();
+    const bool muted = engine.muted, silenced = muted && ! wasMuted;
+    wasMuted = muted;
+    if (! engine.player.isPlaying())
+        return;
+
+    bool recorder = false, listed = false;
+    for (auto id : engine.getNodes())
+        recorder = recorder || engine.get (id)->kind == "recorder";
+    for (auto& item : recordings::latest())
+        listed = listed || item.file == engine.player.getFile();
+    if (silenced || ! recorder || ! listed || lost || device() == nullptr || ! engine.routePlayer())
+        engine.player.stop();
+}
+
 void AudioHost::stop()
 {
+    engine.player.stop();
     manager.removeChangeListener (this);
     manager.removeAudioCallback (this);
     manager.closeAudioDevice();
@@ -266,6 +305,8 @@ void AudioHost::changeListenerCallback (juce::ChangeBroadcaster*)
 
 void AudioHost::audioDeviceAboutToStart (juce::AudioIODevice* d)
 {
+    if (d->getName() != playsOn)        // such as the built-in speakers, after the interface was unplugged
+        engine.player.end();
     engine.prepare (d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples(),
                     d->getActiveInputChannels().countNumberOfSetBits(),
                     d->getActiveOutputChannels().countNumberOfSetBits());

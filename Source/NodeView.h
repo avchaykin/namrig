@@ -71,7 +71,7 @@ private:
 
     RigProcessor* proc() const { return app.engine.get (id); }
     template <typename C, typename... Args> C& make (Args&&...);
-    ParamSlider& slider (const char* param);
+    ParamSlider& slider (const char* param, bool withLabel = true);
     juce::ToggleButton& toggle (const char* param, const juce::String& text);
     juce::ComboBox& choice (const char* param);
     void build();
@@ -89,6 +89,7 @@ private:
     void refreshSpectrum();
     void saveLoops();
     void convert (const juce::File&);
+    void playOrStop (const juce::File&);
     void chooseRecordings();
     juce::String portLabel (bool input, int port) const;
     juce::String neighbourAt (bool input, int port) const;

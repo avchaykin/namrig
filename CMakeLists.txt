@@ -111,6 +111,7 @@ set(ENGINE_SOURCES
     Source/Recorder.cpp
     Source/Looper.cpp
     Source/Spectrum.cpp
+    Source/Player.cpp
     Source/DeviceOut.cpp
     Source/Library.cpp)
 
@@ -119,6 +120,7 @@ set(COMMON_DEFS
     JUCE_USE_CURL=0
     JUCE_PLUGINHOST_VST3=1
     JUCE_PLUGINHOST_AU=1
+    JUCE_USE_MP3AUDIOFORMAT=1      # to play recordings
     JUCE_MODAL_LOOPS_PERMITTED=0)
 if(WIN32)
     # ASIO gives the lowest latency. JUCE brings the header it needs.
@@ -168,12 +170,11 @@ juce_add_console_app(NamRigTests PRODUCT_NAME "NamRigTests" PLUGINHOST_AU TRUE)
 target_sources(NamRigTests PRIVATE ${ENGINE_SOURCES} Tests/Tests.cpp)
 target_include_directories(NamRigTests PRIVATE Source)
 target_compile_definitions(NamRigTests PRIVATE ${COMMON_DEFS}
-    JUCE_USE_MP3AUDIOFORMAT=1      # to read back what was written
     NAM_EXAMPLE_MODELS="${namcore_SOURCE_DIR}/example_models")
 target_link_libraries(NamRigTests PRIVATE namcore_objs mp3lame ${COMMON_LIBS})
 
 enable_testing()
-foreach(suite IN ITEMS nam routing state drift fuzz library recorder looper plugins)
+foreach(suite IN ITEMS nam routing state drift fuzz library recorder looper player plugins)
     add_test(NAME ${suite} COMMAND NamRigTests ${suite})
 endforeach()
 

@@ -355,6 +355,8 @@ MainComponent::MainComponent (const File& dataFolder)
     redoButton.onClick = [this] { run (redo); };
     muteButton.onClick = [this]
     {
+        if (engine.muted && engine.player.isPlaying())
+            return engine.player.stop();        // this was the only sound: don't open the guitar instead
         engine.muted = ! engine.muted;
         settings->setValue ("muted", engine.muted.load());
         updateBar();
@@ -824,6 +826,7 @@ void MainComponent::themeChanged()
 //==============================================================================
 void MainComponent::timerCallback()
 {
+    host.updatePlayer();
     canvas.tick (Canvas::now());
     if (engine.tick())
         canvas.refreshNodes();

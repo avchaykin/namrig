@@ -51,6 +51,13 @@ public:
     /** Call about once a second: reconnects devices that were unplugged. */
     void poll();
 
+    //=== Recordings ===========================================================
+    /** Plays it through the first output block that can be heard. Returns an error, or nothing. */
+    juce::String play (const juce::File&);
+    /** Call often: follows the output block. Playing ends with the sound, when the block is muted or
+        removed, and when the recording is in no list any more, where it could be stopped. */
+    void updatePlayer();
+
     std::function<void()> onChange;
     /** Something the user must know, such as an interface that was unplugged. */
     std::function<void (const juce::String&)> onMessage;
@@ -85,4 +92,6 @@ private:
     bool lost = false;
     juce::StringArray devicesAtLastAttempt;
     std::atomic<bool> needsSync { false };
+    juce::String playsOn;               // the device that was open when it began
+    bool wasMuted = false;
 };

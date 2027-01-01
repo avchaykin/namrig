@@ -67,9 +67,9 @@ void NodeView::togglePower()
     }
 }
 
-ParamSlider& NodeView::slider (const char* name)
+ParamSlider& NodeView::slider (const char* name, bool withLabel)
 {
-    auto& s = make<ParamSlider> (*proc()->param (name));
+    auto& s = make<ParamSlider> (*proc()->param (name), withLabel);
     s.beforeEdit = [this] { app.engine.beginEdit(); };
     s.afterEdit = [this] { canvas.edited(); };
     sliders.push_back (&s);
@@ -258,9 +258,17 @@ void NodeView::build()
             r.isRecording() ? r.stop (describeRig (app.engine, id)) : (void) r.start (describeRig (app.engine, id));
         });
         record->getProperties().set ("big", true);
-        saveTake = button ("save mp3", "Save as MP3", [] (RecorderProcessor& r) { r.save(); });
+        saveTake = button ("save mp3", "Save as MP3", [this] (RecorderProcessor& r)
+        {
+            app.engine.player.stop (r.lastFile());
+            r.save();
+        });
         saveTake->setTooltip ("Saves the last take, named after the time it began. Its description lists the blocks and their settings.");
-        discard = button ("delete", "Delete take", [] (RecorderProcessor& r) { r.discard(); });
+        discard = button ("delete", "Delete take", [this] (RecorderProcessor& r)
+        {
+            app.engine.player.stop (r.lastFile());
+            r.discard();
+        });
         recordings = button ("", "Folder for recordings", [this] (RecorderProcessor&) { chooseRecordings(); });
         auto* show = button ("show", "Show recordings", [] (RecorderProcessor& r)
         {
@@ -277,7 +285,8 @@ void NodeView::build()
             Recording r { &make<juce::TextButton>(), &make<juce::TextButton>(), {} };
             r.name->getProperties().set ("left", true);
             r.name->getProperties().set ("plain", true);
-            r.name->onClick = [this, i] { list[(size_t) i].file.startAsProcess(); };
+            r.name->onClick = [this, i] { playOrStop (list[(size_t) i].file); };
+            r.name->setTitle ("Play recording");
             r.convert->onClick = [this, i] { convert (list[(size_t) i].file); };
             list.push_back (r);
             rows.push_back ({ { { r.name, 0 }, { r.convert, 60 } }, {}, i + 1 == recordings::shown ? 4 : 0 });
@@ -510,7 +519,7 @@ void NodeView::resized()
         auto line = area.removeFromTop (r.height);
         area.removeFromTop (2 + r.gap);
         if (r.label.isNotEmpty())
-            line.removeFromLeft (r.label == "device" ? 56 : 34);
+            line.removeFromLeft (r.label == "device" ? 56 : r.label == "click" || r.label == "snap" ? 42 : 34);
 
         int fixed = 0, flexible = 0;
         for (auto& [c, w] : r.items)
@@ -767,13 +776,22 @@ void NodeView::refreshRecorder()
         if (listGeneration != recordings::generation())
         {
             row.file = used ? items[i].file : juce::File();
-            row.name->setButtonText (used ? theme::shorten (items[i].name, 21) + " " + minutes (items[i].seconds) : i == 0 ? "no recordings yet" : "");
-            row.name->setTooltip (used ? "Open " + row.file.getFileName() : String());
+            if (! used)
+                row.name->setButtonText (i == 0 ? "no recordings yet" : "");
         }
         row.name->setEnabled (used);
         row.convert->setVisible (used && ! collapsed);
         if (! used)
+        {
+            row.name->setToggleState (false, juce::dontSendNotification);
+            row.name->setTooltip ({});
             continue;
+        }
+        const bool plays = app.engine.player.isPlaying() && app.engine.player.getFile() == row.file;
+        row.name->setButtonText (theme::shorten (items[i].name, 21) + " " + minutes (plays ? app.engine.player.seconds() : items[i].seconds));
+        row.name->setToggleState (plays, juce::dontSendNotification);
+        row.name->setTooltip ((plays ? "Stop " : "Play ") + row.file.getFileName());
+        row.name->setEnabled (recordings::progress (row.file.withFileExtension ("wav")) < 0);       // it is about to be replaced
         const bool isMp3 = items[i].isMp3, mine = row.file == r->lastFile() && r->isSaving();
         const auto progress = recordings::progress (row.file);
         row.convert->setButtonText (isMp3 ? "show" : progress >= 0 ? String (juce::roundToInt (progress * 100)) + "%" : "to mp3");
@@ -784,6 +802,16 @@ void NodeView::refreshRecorder()
     listGeneration = recordings::generation();
 }
 
+void NodeView::playOrStop (const juce::File& file)
+{
+    auto& player = app.engine.player;
+    if (player.isPlaying() && player.getFile() == file)
+        player.stop();
+    else if (const auto problem = app.host.play (file); problem.isNotEmpty())
+        app.say (problem);
+    refreshRecorder();
+}
+
 /** From the list: the MP3 is shown, a WAV becomes one. */
 void NodeView::convert (const juce::File& file)
 {
@@ -792,7 +820,7 @@ void NodeView::convert (const juce::File& file)
         return;
     if (file.hasFileExtension ("mp3"))
         file.revealToUser();
-    else if (file == r->lastFile())
+    else if (app.engine.player.stop (file); file == r->lastFile())
         r->save();
     else
         recordings::convert (file, r->param ("trim")->on(), juce::Decibels::decibelsToGain (r->param ("threshold")->get()));
@@ -868,14 +896,15 @@ void NodeView::buildLooper()
     }
 
     auto& snap = choice ("snap");
-    snap.setTooltip ("Recordings begin and end at the closest beat: what was played after it is cut off.\nThe first recording starts at once, unless the click is on");
-    size = &snap;
+    snap.setTooltip ("Recordings begin and end at the closest beat: what was played after it is cut off.\nThe first recording starts at once, unless the click is always on");
     auto& input = toggle ("thru", "Hear input");
     input.setTooltip ("Passes the input on, as when nothing is recorded.\nSwitch it off if your guitar also reaches the output another way");
-    auto& click = slider ("click");
-    click.setTooltip ("A click on every beat, as loud as this. It leaves through port C, or with loop 1 if nothing is connected there");
+    auto& clicks = choice ("clicks");
+    clicks.setTooltip ("From first rec: the beat and the click begin when you press rec, and stop with the loops.\nAlways: recordings join the click that is already going.\nWith a click, loops are always whole beats long");
+    auto& click = slider ("click", false);
+    click.setTooltip ("How loud the click is. It leaves through port C, or with loop 1 if nothing is connected there");
     rows.push_back ({ { { &snap, 110 }, { &input, 0 } }, "snap", 2 });
-    rows.push_back ({ { { &click, 0 } }, {}, 4 });
+    rows.push_back ({ { { &clicks, 126 }, { &click, 0 } }, "click", 4 });
     auto* all = button (L::stopAll, "Stop or play all loops");
     auto& save = make<juce::TextButton> ("save wav");
     save.setTooltip ("Saves the loops in the folder for recordings. Otherwise they are gone when NamRig is closed");
@@ -899,7 +928,9 @@ void NodeView::refreshLooper()
     auto* p = dynamic_cast<L*> (proc());
     if (p == nullptr)
         return;
-    size->setSelectedItemIndex ((int) p->param ("snap")->get(), juce::dontSendNotification);
+    for (auto* c : owned)
+        if (auto* box = dynamic_cast<juce::ComboBox*> (c))
+            box->setSelectedItemIndex ((int) p->param (box->getProperties()["param"].toString())->get(), juce::dontSendNotification);
 
     bool anySounds = false;
     juce::String keys;
@@ -970,10 +1001,15 @@ void NodeView::refreshLooper()
     }
     else
     {
-        now = "beat ";
-        for (int i = 0; i < 4; ++i)
-            now << utf (i == p->beatNow() ? "●" : "○") << " ";
-        now << " " << String (p->tempo(), 1) << " bpm";
+        now = {};
+        if (p->beatNow() >= 0)
+        {
+            now = "beat ";
+            for (int i = 0; i < 4; ++i)
+                now << utf (i == p->beatNow() ? "●" : "○") << " ";
+            now << " ";
+        }
+        now << String (p->tempo(), 1) << " bpm" << (p->beatNow() >= 0 ? "" : p->hasLoops() ? ", the beat starts with play" : ", beat 1 starts with rec");
     }
     if (const auto problem = p->errorText(); now != info || problem != error)
     {

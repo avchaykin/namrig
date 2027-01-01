@@ -46,6 +46,7 @@ public:
     enum Action { record, play, clear, actionsPerTrack, stopAll = tracks * actionsPerTrack, numActions };
     enum class State { empty, waiting, recording, closing, playing, dubbing, stopped };
     enum class Snap { off, beat, bar };
+    enum class Click { off, fromRecording, always };
 
     LooperProcessor();
 
@@ -67,7 +68,7 @@ public:
     Shown show (int track) const;
     /** The loudest sample between two places of a loop, which are 0 to 1. */
     float peakBetween (int track, double from, double to) const;
-    int beatNow() const { return shownBeat; }           // of the bar, 0 to 3
+    int beatNow() const { return shownBeat; }           // of the bar, 0 to 3; -1: it begins with the next recording
     double tempo() const;                               // of the loops, which may not be that of the rig any more
 
     /** The ports with cables, one bit each. */
@@ -109,6 +110,9 @@ private:
     void write (int track, juce::int64 now, int budget);
     bool othersSound (int track) const;
     bool gridIsFixed (int track) const;
+    Click clickMode() const { return (Click) juce::roundToInt (clicks->get()); }
+    /** The beat goes on by itself. Otherwise it begins with the first recording, and stops with the loops. */
+    bool beatIsFree() const { return clickMode() == Click::always; }
     juce::int64 unit() const;
     juce::int64 nearest (juce::int64 time) const;
     juce::int64 recent (juce::int64 beat, juce::int64 now) const;
@@ -132,7 +136,9 @@ private:
     std::array<SmoothGain, tracks> levels;
     SmoothGain clickLevel;
     std::array<Param*, tracks> modes {};
-    Param *snap = nullptr, *thru = nullptr, *click = nullptr;
+    Param *snap = nullptr, *thru = nullptr, *click = nullptr, *clicks = nullptr;
+    juce::int64 clickStart = -1;        // of the first click, which can be a little late
+    float clickGate = 0;
     std::atomic<int> shownBeat { 0 };
     std::atomic<bool> full { false };
     juce::String error;

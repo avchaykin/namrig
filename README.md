@@ -113,7 +113,8 @@ or behind one amplifier to record only that one. It doesn't change the sound, an
 - **Trim silence** leaves out the silence at the beginning and the end, when you save. `Below` sets what counts as silence:
   raise it if hum is kept, lower it if soft notes are cut off. You can change it and save again.
 - **Where are the files?** In `NamRig` in your Music folder. Click the folder's name to choose another one, `show` to open it.
-- **The last five recordings** are listed in the block. Click one to hear it in your usual player.
+- **The last five recordings** are listed in the block. Click one to hear it through your Output block, and again to stop it.
+  It also stops when you press `mute`, mute the Output block or close NamRig.
   `to mp3` converts a `.wav` with the `Trim silence` setting of the block, and moves the `.wav` to the trash. `show` opens the folder of an MP3.
 - **Nothing gets lost:** while you play, the recording is written to a `.wav` file in the same folder. It goes to
   the trash when the take is saved as an MP3 and you record the next one, or when you press `delete`.
@@ -134,8 +135,11 @@ A **Looper** (in `blocks`) has four loops. Usually it goes behind the amplifier,
 - **Stay on the beat:** set `snap` to beats or bars. Recordings then begin and end at the nearest beat. If you press
   too late, what was played after the beat is cut off; if you press too early, the recording goes on until the beat.
   A recording is at least one beat or bar long.
-- **Which beat?** Set the tempo at the top. The first recording starts the beat, or you turn up `Click` and play to that.
-  The tempo of loops can't change afterwards. Clear all of them to use another one.
+- **Play to a click:** set the tempo at the top, and choose one under `click`. The slider next to it sets how loud it is.
+  With a click, loops are always whole beats long, even if `snap` is off.
+  - `from first rec`: beat 1 is the moment you press `rec`. The click stops and starts again with the loops.
+  - `always`: the click is there before you record, and recordings join its beat. Set `snap`, too, so that they begin on it.
+- **Another tempo?** The tempo of loops can't change afterwards. Clear all of them to use another one.
 - **Hear the click only in your headphones:** connect port `C` to another Output block.
 - **Separate inputs and outputs:** each loop has its own ports, `1` to `4`. A port without a cable uses the one above it,
   so one cable on each side is enough for all loops.

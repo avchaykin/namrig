@@ -133,7 +133,8 @@ LooperProcessor::LooperProcessor() : RigProcessor ("looper", "Looper", tracks, t
     }
     snap = &addChoice ("snap", "Snap", { "off", "to beats", "to bars" }, 0);
     thru = &addToggle ("thru", "Hear input", true);
-    click = &addParam ("click", "Click", "dB", -60, 0, -60, -20);
+    click = &addParam ("click", "Click level", "dB", -60, 0, -12, -20);
+    clicks = &addChoice ("clicks", "Click", { "off", "from first rec", "always" }, 0);
 }
 
 void LooperProcessor::setKey (int action, int key)
@@ -162,6 +163,12 @@ void LooperProcessor::writeState (juce::ValueTree& t, bool heavy)
 void LooperProcessor::readState (const juce::ValueTree& t)
 {
     RigProcessor::readState (t);
+    if (! t.hasProperty ("p_clicks"))       // before there was a choice, the level decided
+    {
+        clicks->value = (float) (click->get() > click->min ? Click::always : Click::off);
+        if (click->get() <= click->min)
+            click->value = click->def;
+    }
     if (std::exchange (keysKnown, true))
         return;             // undo doesn't touch the pedals: choosing one is not a step of its own
     const auto all = juce::StringArray::fromTokens (t["midi"].toString(), " ", {});
@@ -343,6 +350,8 @@ void LooperProcessor::prepare (double sampleRate, int)
     for (int i = 0; i < tracks; ++i)
         levels[(size_t) i].prepare (sampleRate, *params[(size_t) i * 2]);
     clickLevel.prepare (sampleRate, *click);
+    clickStart = -1;
+    clickGate = 0;
 
     // A recording that was interrupted can't go on: there is a hole in it.
     for (auto& t : l.track)
@@ -364,6 +373,7 @@ void LooperProcessor::prepare (double sampleRate, int)
         const auto ratio = sampleRate / l.rate;
         const auto oldBeat = l.beat.load();
         l.beat = juce::jmax ((int64) 1, (int64) std::llround ((double) oldBeat * ratio));
+        const auto oldOrigin = l.origin;
         l.origin = (int64) std::llround ((double) l.origin * ratio);
         l.time = (int64) std::llround ((double) l.time * ratio);
         for (auto& t : l.track)
@@ -393,9 +403,13 @@ void LooperProcessor::prepare (double sampleRate, int)
             for (int i = 0; i < Track::maxChunks; ++i)
                 fresh->chunks[(size_t) i] = t.chunks[(size_t) i].exchange (fresh->chunks[(size_t) i].load());
             fresh->numChunks = t.numChunks.exchange (fresh->numChunks.load());
-            t.start = (int64) std::llround ((double) t.start * ratio);
-            if (whole && t.beats > 0)       // on a beat before, on a beat now
-                t.start = l.origin + (int64) std::llround ((double) (t.start - l.origin) / (double) l.beat) * l.beat;
+            if (whole && t.beats > 0)       // as many beats behind the origin as before, and as far behind that beat
+            {
+                const auto since = t.start - oldOrigin, rest = wrap (since, oldBeat);
+                t.start = l.origin + (since - rest) / oldBeat * l.beat + (int64) std::llround ((double) rest * ratio);
+            }
+            else
+                t.start = (int64) std::llround ((double) t.start * ratio);
             t.length = available;
             t.playFrom = l.time;
         }
@@ -436,7 +450,7 @@ bool LooperProcessor::othersSound (int track) const
 /** The beat is given by the click or by another loop. Otherwise the first recording decides. */
 bool LooperProcessor::gridIsFixed (int track) const
 {
-    if (click->get() > click->min)
+    if (beatIsFree())
         return true;
     for (int i = 0; i < tracks; ++i)
         if (const auto& t = loops->track[(size_t) i]; i != track && (t.length > 0 || t.numSessions > 0))
@@ -502,7 +516,8 @@ void LooperProcessor::finish (int track, int64 now)
         t.reset();
         return;
     }
-    const auto u = unit();
+    // With a click, whole beats even if nothing else snaps: the loop would drift away from it.
+    const auto u = unit() == 0 && clickMode() != Click::off ? loops->beat.load (std::memory_order_relaxed) : unit();
     const auto shortest = juce::jmax ((int64) fade * 4, (int64) s.latency + fade * 2);
     const auto room = juce::jmin ((int64) (rate * longest), (int64) t.numChunks.load (std::memory_order_acquire) << Chunk::bits);
     auto length = heard - s.from;
@@ -557,17 +572,21 @@ void LooperProcessor::pressRecord (int track, int64 now)
     auto from = heard;
     if (gridIsFixed (track))
     {
-        if (unit() > 0 && ! othersSound (track) && click->get() <= click->min)
+        if ((unit() > 0 || clickMode() != Click::off) && ! othersSound (track) && ! beatIsFree())
         {
             // The beat can't be heard, so it begins now. The loops stay aligned to each other.
             for (auto& other : l.track)
                 other.start += heard - l.origin;
             l.origin = heard;
+            clickStart = now;
         }
         from = recent (nearest (heard), now);
     }
     else
+    {
         l.origin = heard;
+        clickStart = now;
+    }
     full = false;
     t.hasBefore = false;
     t.numSessions = 1;
@@ -597,7 +616,7 @@ void LooperProcessor::pressPlay (int track, int64 now)
     if (t.length == 0)
         return;
 
-    if (! othersSound (track) && click->get() <= click->min)
+    if (! othersSound (track) && ! beatIsFree())
     {
         // Everything is silent: begin with the beginning. The loops stay aligned to each other.
         const auto shift = now - t.start;
@@ -611,12 +630,12 @@ void LooperProcessor::pressPlay (int track, int64 now)
     t.playFrom = now;
 }
 
-/** From the beginning if there is no click, and as they were recorded together. */
+/** From the beginning if the beat is not free, and as they were recorded together. */
 void LooperProcessor::playAll (int64 now)
 {
     auto& l = *loops;
     std::optional<int64> shift;
-    if (click->get() > click->min)
+    if (beatIsFree())
         shift = 0;
     for (auto& t : l.track)
         if (t.length > 0 && ! t.clearing)
@@ -831,27 +850,40 @@ void LooperProcessor::render (juce::AudioBuffer<float>& b)
             t.reset();
     }
 
+    bool running = beatIsFree();
+    for (auto& t : l.track)
+        running = running || t.playing || (t.numSessions > 0 && t.sessions[(size_t) t.numSessions - 1].open);
+    const bool clicking = running && clickMode() != Click::off && click->get() > click->min;
     clickLevel.update (*click);
-    if (click->get() > click->min || clickLevel.v.isSmoothing())
+    if (clicking || clickGate > 0)
     {
         const auto to = (outs >> clickPort & 1) != 0 ? clickPort : sourceOf (outs & 15, 0);
         auto *left = b.getWritePointer (to * 2), *right = b.getWritePointer (to * 2 + 1);
         const auto beat = l.beat.load (std::memory_order_relaxed);
+        const auto length = (int64) (rate * 0.04);
         for (int k = 0; k < n; ++k)
         {
-            const auto g = clickLevel.next();
-            const auto since = wrap (l.time + k - l.origin, beat * 4);
-            if (const auto seconds = (float) (since % beat) / (float) rate; seconds < 0.04f)
+            auto since = wrap (l.time + k - l.origin, beat * 4);
+            // The beat began when the player heard it, which was before the button got here: the first click is late.
+            if (const auto first = l.time + k - clickStart; clickStart >= 0 && first >= 0 && first < length)
+                since = first;
+            const auto at = since % beat;
+            clickGate = ! clicking ? juce::jmax (0.0f, clickGate - step) : at == 0 ? 1.0f : juce::jmin (1.0f, clickGate + step);
+            const auto g = clickLevel.next() * clickGate;
+            if (at < length)
             {
+                const auto seconds = (float) at / (float) rate;
                 const auto v = g * std::exp (-seconds * 120) * std::sin (juce::MathConstants<float>::twoPi * (since < beat ? 1760.0f : 1175.0f) * seconds);
                 left[k] += v;
                 right[k] += v;
             }
         }
     }
+    else
+        clickLevel.v.skip (n);      // ready for the next first click
 
     l.time += n;
-    shownBeat = (int) (wrap (l.time - latency - l.origin, l.beat * 4) / l.beat);
+    shownBeat = ! running ? -1 : (int) (wrap (l.time - latency - l.origin, l.beat * 4) / l.beat);
     for (auto& t : l.track)
     {
         auto state = t.length == 0 ? State::empty : t.playing ? State::playing : State::stopped;

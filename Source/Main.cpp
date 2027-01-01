@@ -508,6 +508,186 @@ private:
             in->setSelectedId (in->getItemId (in->getNumItems() - 1), juce::sendNotificationSync);
             check (! host.isLost() && host.error().isEmpty() && host.getSetup().outputDeviceName == "Built-in", "the built-in device can be chosen instead");
         });
+        open ({ "USB interface" }, [&] (MainComponent& m, DemoAudio& devices)
+        {
+            // Recordings play here, and nowhere else.
+            auto& host = m.getHost();
+            auto& e = m.getEngine();
+            auto& canvas = m.getCanvas();
+            devices.connected = { "USB interface" };
+            auto setup = host.getSetup();
+            setup.inputDeviceName = setup.outputDeviceName = "USB interface";
+            host.apply (setup);
+            e.muted = true;                 // the guitar is silent, this is not
+            canvas.select (e.getNodes()[1]);
+            canvas.addItem ("block:recorder");
+            const auto id = canvas.getSelectedNode();
+            auto* output = dynamic_cast<OutputProcessor*> (e.get (e.getNodes()[2]));
+            output->left = 2;
+            output->right = 3;
+            output->param ("level")->value = -6.0206f;
+            e.routingChanged();
+
+            const auto folder = RecorderProcessor::folder;
+            folder.createDirectory();
+            const auto file = folder.getChildFile ("2026-02-03 04-05-06.wav");
+            {
+                juce::AudioBuffer<float> tone (2, 44100 * 3);
+                for (int i = 0; i < tone.getNumSamples(); ++i)
+                {
+                    tone.setSample (0, i, 0.5f * (float) std::sin (i * 2 * 3.14159265 * 441 / 44100));
+                    tone.setSample (1, i, 0.25f);
+                }
+                std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream> (file);
+                juce::WavAudioFormat().createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (44100).withNumChannels (2).withBitsPerSample (24))->writeFromAudioSampleBuffer (tone, 0, tone.getNumSamples());
+            }
+            recordings::refresh (true);
+            canvas.refreshNodes();
+            auto& view = *findView (m, id);
+            auto* name = buttonOf (view, "Play recording");
+            check (name != nullptr && name->getButtonText() == "02-03 04:05:06 0:03", "a recording in the list");
+
+            float peaks[4] {};
+            const auto run = [&] (double seconds)
+            {
+                std::fill (std::begin (peaks), std::end (peaks), 0.0f);
+                juce::AudioBuffer<float> in (2, 64), out (4, 64);
+                in.clear();
+                for (int n = (int) (seconds * 48000); n > 0; n -= 64)
+                {
+                    for (int c = 0; c < 4; ++c)
+                        for (int i = 0; i < 64; ++i)
+                            out.setSample (c, i, 9);
+                    if (host.device() != nullptr)
+                        DemoAudio::run (*host.device(), in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 4, 64);
+                    for (int c = 0; c < 4; ++c)
+                        peaks[c] = juce::jmax (peaks[c], out.getMagnitude (c, 0, 64));
+                    if (n % 640 < 64)
+                        juce::Thread::sleep (1);        // the file is read by a thread
+                }
+                host.updatePlayer();
+                canvas.refreshNodes();
+            };
+            const auto silent = [&] { return *std::max_element (std::begin (peaks), std::end (peaks)) < 1.0e-6f; };
+            const auto start = [&]
+            {
+                name->onClick();
+                juce::Thread::sleep (60);
+                run (0.5);
+                return e.player.isPlaying() && peaks[2] > 0.2f;
+            };
+            host.updatePlayer();
+            check (start() && std::abs (peaks[2] - 0.25f) < 0.01f && std::abs (peaks[3] - 0.125f) < 0.01f && peaks[0] < 1.0e-6f && peaks[1] < 1.0e-6f,
+                   "plays through the channels and with the level of the output block: " + juce::String (peaks[2], 3) + ", " + juce::String (peaks[3], 3));
+            check (name->getToggleState() && name->getTooltip().startsWith ("Stop"), "the list shows it");
+            run (1);
+            check (name->getButtonText().endsWith (" 0:01") || name->getButtonText().endsWith (" 0:02"), "and where it is: " + name->getButtonText());
+            name->onClick();
+            run (0.1);
+            check (! e.player.isPlaying() && silent() && ! name->getToggleState(), "a second click stops it");
+            check (start(), "plays again");
+            run (4);
+            check (! e.player.isPlaying() && name->getButtonText().endsWith (" 0:03"), "ends at the end");
+            e.muted = false;
+            host.updatePlayer();
+            check (start(), "and once more");
+            e.muted = true;
+            host.updatePlayer();
+            run (0.1);
+            check (! e.player.isPlaying() && silent(), "mute stops it");
+            check (start(), "and again");
+            buttonOf (view, "Convert to MP3")->onClick();
+            check (! e.player.isPlaying() && ! name->isEnabled(), "converting closes the file");
+            for (int i = 0; i < 1000 && recordings::progress (file) >= 0; ++i)
+                juce::Thread::sleep (5);
+            recordings::refresh (true);
+            canvas.refreshNodes();
+            check (start() && e.player.getFile().hasFileExtension ("mp3") && std::abs (peaks[2] - 0.25f) < 0.03f, "plays the MP3: " + juce::String (peaks[2], 3));
+            e.beginEdit();
+            e.remove (id, true);
+            host.updatePlayer();
+            run (0.1);
+            check (! e.player.isPlaying() && silent(), "removing the recorder stops it");
+            e.undo();
+            host.updatePlayer();
+            canvas.refreshNodes();
+            name = buttonOf (*findView (m, id), "Play recording");
+            check (start(), "undo brings back the list");
+            run (0.01);
+
+            const auto outId = e.getNodes()[2];
+            const auto other = e.add ("output", {});      // on channels 1 and 2
+            canvas.sync();
+            const auto muteBlock = [&] (bool on) { e.get (outId)->bypassed = on; host.updatePlayer(); };
+            muteBlock (true);
+            run (0.1);
+            check (! e.player.isPlaying() && silent(), "muting its output block stops it, and no other block takes over");
+            e.remove (other, false);
+            name->onClick();
+            run (0.1);
+            check (! e.player.isPlaying() && silent(), "nothing plays through a muted block");
+            muteBlock (false);
+            check (start(), "unmuted, it plays");
+            e.beginEdit();
+            e.remove (outId, false);
+            run (0.1);
+            host.updatePlayer();
+            run (0.1);
+            check (! e.player.isPlaying() && silent(), "without an output block, it stops");
+            name->onClick();
+            check (! e.player.isPlaying(), "and can't play");
+            e.undo();
+            canvas.refreshNodes();
+            name = buttonOf (*findView (m, id), "Play recording");
+            e.muted = true;
+            check (start(), "plays while the guitar is muted");
+            m.keyPressed (juce::KeyPress ('m', {}, 'm'));
+            check (! e.player.isPlaying() && e.muted, "M stops it and the guitar stays muted");
+            m.keyPressed (juce::KeyPress ('m', {}, 'm'));
+            check (! e.muted, "M again opens the guitar");
+            m.keyPressed (juce::KeyPress ('m', {}, 'm'));
+
+            check (start(), "plays before newer recordings come");
+            juce::Array<juce::File> newer;
+            for (int i = 0; i < 5; ++i)
+            {
+                newer.add (folder.getChildFile ("2026-02-04 04-05-0" + juce::String (i) + ".mp3"));
+                e.player.getFile().copyFileTo (newer.getLast());
+            }
+            recordings::refresh (true);
+            host.updatePlayer();
+            check (! e.player.isPlaying(), "stops when it leaves the list");
+            for (auto& f : newer)
+                f.deleteFile();
+            recordings::refresh (true);
+            canvas.refreshNodes();
+
+            devices.connected = { "USB interface", "Built-in" };
+            devices.changed();
+            host.handleChanges();
+            check (start(), "plays before the interface is unplugged");
+            devices.connected = { "Built-in" };
+            devices.changed();
+            run (0.1);
+            check (silent(), "unplugged: not a sound from the built-in speakers");
+            host.handleChanges();
+            check (! e.player.isPlaying() && host.isLost(), "and it has stopped");
+            devices.connected = { "USB interface" };
+            devices.changed();
+            host.handleChanges();
+            check (! host.isLost() && start(), "connected again, it plays");
+            const auto before = juce::Time::getMillisecondCounter();
+            host.stop();
+            check (! e.player.isPlaying() && juce::Time::getMillisecondCounter() - before < 1000, "closing stops it, at once");
+            name->onClick();
+            check (! e.player.isPlaying(), "without a device, nothing plays");
+            host.start();
+            setup = host.getSetup();
+            setup.inputDeviceName = setup.outputDeviceName = "Built-in";      // as it was for the next test
+            devices.connected = { "USB interface", "Built-in" };
+            host.apply (setup);
+            folder.deleteRecursively();
+        });
         open ({ "USB interface", "Built-in" }, [&] (MainComponent& m, DemoAudio&)
         {
             check (m.getHost().getSetup().outputDeviceName == "Built-in" && ! m.getHost().isLost(), "and is remembered: " + m.getHost().getSetup().outputDeviceName);
