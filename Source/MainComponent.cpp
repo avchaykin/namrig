@@ -67,7 +67,8 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
     }
 
     colours.setTitle ("Colours");
-    colours.addItemList ({ "white on black", "black on white" }, 1);
+    for (auto& s : theme::schemes)
+        colours.addItem (s.name, colours.getNumItems() + 1);
     lines.setTitle ("Lines and icons");
     lines.addItemList ({ "fine", "bold, for standard displays" }, 1);
     cables.setTitle ("Cable shape");
@@ -79,7 +80,7 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
         c->onChange = [this]
         {
             if (onView)
-                onView ({ colours.getSelectedItemIndex() == 1, lines.getSelectedItemIndex() == 1, cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex() });
+                onView ({ colours.getSelectedItemIndex(), lines.getSelectedItemIndex() == 1, cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex() });
         };
         box.addAndMakeVisible (c);
     }
@@ -89,7 +90,7 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
 
 void SettingsPanel::refresh (const ViewOptions& view)
 {
-    colours.setSelectedItemIndex (view.light ? 1 : 0, juce::dontSendNotification);
+    colours.setSelectedItemIndex (view.scheme, juce::dontSendNotification);
     lines.setSelectedItemIndex (view.bold ? 1 : 0, juce::dontSendNotification);
     cables.setSelectedItemIndex (view.bentCables ? 1 : 0, juce::dontSendNotification);
     signal.setSelectedItemIndex ((int) view.signal, juce::dontSendNotification);
@@ -202,13 +203,14 @@ void SettingsPanel::paintBox (juce::Graphics& g)
     const auto width = bounds.getWidth();
     g.setColour (theme::paper());
     g.fillRoundedRectangle (bounds.toFloat(), theme::radius);
-    g.setColour (theme::ink());
+    g.setColour (theme::line());
     theme::frame (g, bounds);
+    g.setColour (theme::title());
     theme::text (g, "SETTINGS", 20, { 0, 12, width, 24 }, theme::fontSize, true);
 
     const auto section = [&] (const String& title, int top, const juce::StringArray& labels)
     {
-        g.setColour (theme::ink());
+        g.setColour (theme::title());
         theme::text (g, title, 20, { 0, top - 30, width, 24 }, theme::fontSize, true);
         const auto x = 28 + juce::roundToInt (theme::cell() * (float) title.length());
         g.setColour (theme::faint());
@@ -268,7 +270,16 @@ MainComponent::MainComponent (const File& dataFolder)
       canvas (app), sidebar (app), panel (host)
 {
     folder.getChildFile ("Rigs").createDirectory();
-    theme::light = settings->getBoolValue ("light");
+    theme::scheme = settings->getBoolValue ("light") ? theme::blackOnWhite : theme::whiteOnBlack;      // before there were schemes
+    for (size_t i = 0; i < theme::schemes.size(); ++i)
+    {
+        if (settings->getValue ("scheme") == theme::schemes[i].name)
+            theme::scheme = (int) i;
+        if (settings->getValue ("darkScheme") == theme::schemes[i].name)
+            darkScheme = (int) i;
+    }
+    if (theme::scheme != theme::blackOnWhite)
+        darkScheme = theme::scheme;
     theme::bold = settings->getBoolValue ("bold");
     look.refresh();
     juce::LookAndFeel::setDefaultLookAndFeel (&look);
@@ -293,7 +304,7 @@ MainComponent::MainComponent (const File& dataFolder)
             canvas.setSignalStyle ((Canvas::Signal) i);
     panel.onView = [this] (const ViewOptions& v)
     {
-        if (v.light != theme::light)                    setLight (v.light);
+        if (v.scheme != theme::scheme)                  setScheme (v.scheme);
         if (v.bold != theme::bold)                      setBold (v.bold);
         if (v.bentCables != canvas.hasBentCables())     setBentCables (v.bentCables);
         if (v.signal != canvas.getSignalStyle())        setSignalStyle (v.signal);
@@ -691,10 +702,17 @@ void MainComponent::setBold (bool bold)
     themeChanged();
 }
 
-void MainComponent::setLight (bool light)
+void MainComponent::setScheme (int index)
 {
-    theme::light = light;
-    settings->setValue ("light", light);
+    if (! juce::isPositiveAndBelow (index, (int) theme::schemes.size()))
+        return;
+    theme::scheme = index;
+    settings->setValue ("scheme", theme::schemes[(size_t) index].name);
+    if (index != theme::blackOnWhite)
+    {
+        darkScheme = index;
+        settings->setValue ("darkScheme", theme::schemes[(size_t) index].name);
+    }
     themeChanged();
 }
 
@@ -783,12 +801,14 @@ void MainComponent::updateBar()
 void MainComponent::paint (juce::Graphics& g)
 {
     g.fillAll (theme::paper());
-    g.setColour (theme::ink());
+    g.setColour (theme::line());
     g.fillRect (0, barHeight - theme::rule(), getWidth(), theme::rule());
     g.fillRect (0, getHeight() - statusHeight, getWidth(), theme::rule());
+    g.setColour (theme::title());
     theme::text (g, "NAMRIG", 14, { 0, 0, 100, barHeight }, 14, true);
 
     const auto line = getLocalBounds().removeFromBottom (statusHeight).withTrimmedTop (1);
+    g.setColour (theme::ink());
     theme::textRight (g, cpu, (float) getWidth() - 14, line);
     const auto room = (int) ((float) (getWidth() - 40) / theme::cell()) - cpu.length();
     g.setColour (message.isEmpty() ? theme::dim() : theme::ink());
@@ -905,7 +925,14 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const String&)
     {
         item (m, arrange, "Arrange blocks", "cmd L");
         item (m, showAll, "Show everything", "cmd 0");
-        item (m, invert, "Black on white", "cmd I", true, theme::light);
+        juce::PopupMenu colours;
+        for (int i = 0; i < (int) theme::schemes.size(); ++i)
+        {
+            const String name (theme::schemes[(size_t) i].name);
+            item (colours, firstScheme + i, name.substring (0, 1).toUpperCase() + name.substring (1), {}, true, theme::scheme == i);
+        }
+        m.addSubMenu ("Colours", colours);
+        item (m, invert, "Black on white", "cmd I", true, theme::scheme == theme::blackOnWhite);
         item (m, bolder, "Bold lines and icons", {}, true, theme::bold);
         m.addSeparator();
         item (m, straightCables, "Straight cables", canvas.hasBentCables() ? "cmd B" : "", true, ! canvas.hasBentCables());
@@ -965,7 +992,7 @@ void MainComponent::run (int command)
         case remove:    canvas.deleteSelection(); break;
         case arrange:   canvas.arrange(); break;
         case showAll:   canvas.showAll(); break;
-        case invert:    setLight (! theme::light); break;
+        case invert:    setScheme (theme::scheme == theme::blackOnWhite ? darkScheme : theme::blackOnWhite); break;
         case bolder:    setBold (! theme::bold); break;
         case straightCables: setBentCables (false); break;
         case bentCables:     setBentCables (true); break;
@@ -976,7 +1003,9 @@ void MainComponent::run (int command)
         case preferences: showSettings(); break;
         case addFolder: sidebar.addFolder(); break;
         default:
-            if (const auto files = rigFiles(); juce::isPositiveAndBelow (command - firstRecent, files.size()))
+            if (command >= firstScheme && command < firstRecent)
+                setScheme (command - firstScheme);
+            else if (const auto files = rigFiles(); juce::isPositiveAndBelow (command - firstRecent, files.size()))
                 whenSaved ([this, f = files[command - firstRecent]] { openRig (f); });
             break;
     }

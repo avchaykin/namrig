@@ -800,7 +800,7 @@ void Canvas::paintCables (juce::Graphics& g)
 {
     const auto line = [&g] (const juce::Path& p, float thickness, bool dim = false)
     {
-        g.setColour (dim ? theme::dim() : theme::ink());
+        g.setColour (dim ? theme::idle() : theme::signal());
         g.strokePath (p, juce::PathStrokeType (thickness));
     };
     const auto normal = theme::bold ? 2.6f : 1.4f, thick = theme::bold ? 4.5f : 3.0f;
@@ -816,7 +816,7 @@ void Canvas::paintCables (juce::Graphics& g)
         const bool open = carriesSignal (c);
         if (style == Signal::waves && open)
         {
-            g.setColour (theme::ink());
+            g.setColour (theme::signal());
             const auto it = flows.find (c.src.uid);
             if (it != flows.end() && it->second.still <= Flow::length)
                 g.fillPath (wavePath (p, c.src, ways.at (c.src.uid), strong ? thick : normal));
@@ -846,7 +846,7 @@ void Canvas::paintCables (juce::Graphics& g)
             juce::Path dashed;
             const float pattern[] = { 5.0f, 4.0f };
             juce::PathStrokeType ((float) theme::rule()).createDashedStroke (dashed, p, pattern, 2);
-            g.setColour (theme::dim());
+            g.setColour (theme::idle());
             g.fillPath (dashed);
         }
     }

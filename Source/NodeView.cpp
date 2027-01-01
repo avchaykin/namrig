@@ -745,10 +745,10 @@ void NodeView::paintCollapsed (juce::Graphics& g)
     const auto dim = ink.withAlpha (0.5f);
     if (selected)
     {
-        g.setColour (theme::ink());
+        g.setColour (theme::select());
         g.fillRoundedRectangle (c.toFloat().reduced (0.5f), theme::radius);
     }
-    g.setColour (theme::ink());
+    g.setColour (selected ? theme::select() : theme::line());
     theme::frame (g, c, selected);
 
     auto text = c.reduced (margin, 0);
@@ -777,7 +777,7 @@ void NodeView::paintCollapsed (juce::Graphics& g)
 
     // The file is more telling than "NAM". A block that is off has a dim name.
     const auto name = (error.isNotEmpty() ? "! " : "") + (p->kind == "nam" || p->kind == "cab" ? p->displayName() : p->displayName().toUpperCase());
-    g.setColour (p->isOff() ? dim : ink);
+    g.setColour (p->isOff() ? dim : selected ? theme::paper() : error.isNotEmpty() ? theme::alert() : theme::title());
     theme::text (g, theme::shorten (name, (int) ((float) text.getWidth() / theme::cell())), (float) text.getX(), text, theme::fontSize, true);
 }
 
@@ -803,21 +803,21 @@ void NodeView::paint (juce::Graphics& g)
         {
             juce::Path top;
             top.addRoundedRectangle (f.getX(), f.getY(), f.getWidth(), (float) headerHeight, theme::radius, theme::radius, true, true, false, false);
-            g.setColour (theme::ink());
+            g.setColour (theme::select());
             g.fillPath (top);
         }
 
-        g.setColour (selected ? theme::paper() : theme::ink());
+        g.setColour (selected ? theme::paper() : theme::title());
         const auto beside = theme::bold && ! isPedal() ? 2.0f : 0.0f;       // the ports are larger
         const auto name = p->kind == "nam" ? String ("NAM") : p->kind == "cab" ? String ("CAB") : p->displayName().toUpperCase();
         theme::text (g, theme::shorten (name, isPedal() ? 19 : 27), (float) c.getX() + margin + beside, header, theme::fontSize, true);
 
-        g.setColour (theme::ink());
+        g.setColour (selected ? theme::select() : theme::line());
         g.fillRect (c.getX(), headerHeight, c.getWidth(), theme::rule());
         theme::frame (g, c, selected);
 
         const auto line = c.reduced (margin, 0).withY (headerHeight + 3).withHeight (18);
-        g.setColour (error.isEmpty() ? theme::dim() : theme::ink());
+        g.setColour (error.isEmpty() ? theme::dim() : theme::alert());
         theme::text (g, theme::shorten (error.isEmpty() ? info : "! " + error, 35), (float) line.getX(), line);
 
         g.setColour (theme::dim());
@@ -830,7 +830,7 @@ void NodeView::paint (juce::Graphics& g)
     if (! pedals.empty() && ! collapsed)
     {
         // The signal runs through the row: ──[+]──[pedal]──[+]──
-        g.setColour (theme::ink());
+        g.setColour (theme::signal());
         if (vertical)
             g.fillRect (plus[0]->getBounds().getCentreX(), headerHeight, theme::rule(), plus[(int) pedals.size()]->getBottom() - headerHeight);
         else
@@ -852,9 +852,9 @@ void NodeView::paint (juce::Graphics& g)
             const auto r = size + (hover ? 2.0f : 0.0f);
             const auto dot = Rectangle<float> (r * 2, r * 2).withCentre (at);
             const bool used = canvas.isPortUsed (id, input, i);
-            g.setColour (used || hover ? theme::ink() : theme::paper());
+            g.setColour (used || hover ? theme::signal() : theme::paper());
             g.fillEllipse (dot);
-            g.setColour (theme::ink());
+            g.setColour (used || hover ? theme::signal() : theme::line());
             g.drawEllipse (dot, (float) theme::rule());
         }
 }

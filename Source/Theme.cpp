@@ -8,7 +8,18 @@ using juce::String;
 
 namespace theme
 {
-    bool light = false, bold = false;
+    //                          paper       ink         line        select      title       signal      value       on          alert
+    const std::vector<Scheme> schemes {
+        { "white on black", 0xff000000, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff },
+        { "black on white", 0xffffffff, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000 },
+        { "monokai",        0xff272822, 0xfff8f8f2, 0xff8f8a75, 0xff66d9ef, 0xfff9447f, 0xffa6e22e, 0xffae81ff, 0xffa6e22e, 0xfffd971f },
+        { "twilight",       0xff141414, 0xfff7f7f7, 0xff6f6a70, 0xfff9ee98, 0xffcda869, 0xff8f9d6a, 0xff8b9dbd, 0xff8f9d6a, 0xffcf6a4c },
+        { "dracula",        0xff282a36, 0xfff8f8f2, 0xff7385ba, 0xffbd93f9, 0xffff79c6, 0xff50fa7b, 0xff8be9fd, 0xff50fa7b, 0xffffb86c },
+        { "nord",           0xff2e3440, 0xffeceff4, 0xff7b88a1, 0xff88c0d0, 0xff8fb0d2, 0xffa3be8c, 0xffebcb8b, 0xffa3be8c, 0xffe0977f },
+        { "gruvbox",        0xff282828, 0xffebdbb2, 0xff928374, 0xfffabd2f, 0xfffe8019, 0xffb8bb26, 0xff83a598, 0xffb8bb26, 0xffff6a55 },
+    };
+    int scheme = whiteOnBlack;
+    bool bold = false;
 
     static juce::Typeface::Ptr face (bool bold)
     {
@@ -79,7 +90,7 @@ void ThemeLook::refresh()
     setColour (juce::Label::textColourId, ink());
     setColour (juce::TextEditor::backgroundColourId, paper());
     setColour (juce::TextEditor::textColourId, ink());
-    setColour (juce::TextEditor::highlightColourId, ink());
+    setColour (juce::TextEditor::highlightColourId, select());
     setColour (juce::TextEditor::highlightedTextColourId, paper());
     setColour (juce::CaretComponent::caretColourId, ink());
     setColour (juce::ListBox::backgroundColourId, clear);
@@ -102,9 +113,10 @@ void ThemeLook::drawButtonBackground (Graphics& g, juce::Button& b, const juce::
 {
     const auto r = b.getLocalBounds();
     const bool on = b.getToggleState() != down;
+    const auto fill = b.getProperties()["big"] ? theme::on() : select();
     if (on)
     {
-        g.setColour (ink());
+        g.setColour (fill);
         g.fillRoundedRectangle (r.toFloat().reduced (0.5f), radius);
     }
     if (b.getProperties()["plain"] && ! over && ! b.hasKeyboardFocus (false))
@@ -112,7 +124,7 @@ void ThemeLook::drawButtonBackground (Graphics& g, juce::Button& b, const juce::
     if (b.getProperties()["inverted"])
         g.setColour (paper());
     else
-        g.setColour (b.isEnabled() ? (over || on || b.hasKeyboardFocus (false) ? ink() : dim()) : faint());
+        g.setColour (! b.isEnabled() ? faint() : on ? fill : over || b.hasKeyboardFocus (false) ? ink() : dim());
     frame (g, r);
 }
 
@@ -138,8 +150,10 @@ void ThemeLook::drawButtonText (Graphics& g, juce::TextButton& b, bool, bool dow
 
 void ThemeLook::drawToggleButton (Graphics& g, juce::ToggleButton& b, bool over, bool)
 {
-    g.setColour (over || b.getToggleState() || b.hasKeyboardFocus (false) ? ink() : dim());
+    const auto colour = over || b.getToggleState() || b.hasKeyboardFocus (false) ? ink() : dim();
+    g.setColour (b.getToggleState() ? theme::on() : colour);
     text (g, b.getToggleState() ? "[x]" : "[ ]", 0, b.getLocalBounds(), fontSize, bold);
+    g.setColour (colour);
     text (g, b.getButtonText(), cell() * 4, b.getLocalBounds());
 }
 
@@ -170,7 +184,7 @@ void ThemeLook::drawMenuBarBackground (Graphics& g, int w, int h, bool, juce::Me
 void ThemeLook::drawMenuBarItem (Graphics& g, int w, int h, int, const String& name, bool over, bool open, bool, juce::MenuBarComponent&)
 {
     if (open || over)
-        g.fillAll (ink());
+        g.fillAll (select());
     g.setColour (open || over ? paper() : ink());
     text (g, name, ((float) w - cell() * (float) name.length()) / 2, { w, h });
 }
@@ -178,7 +192,7 @@ void ThemeLook::drawMenuBarItem (Graphics& g, int w, int h, int, const String& n
 void ThemeLook::drawPopupMenuBackground (Graphics& g, int w, int h)
 {
     g.fillAll (paper());
-    g.setColour (ink());
+    g.setColour (line());
     g.drawRect (0, 0, w, h, rule());
 }
 
@@ -196,7 +210,7 @@ void ThemeLook::drawPopupMenuItem (Graphics& g, const Rectangle<int>& area, bool
     const bool inverted = highlighted && active;
     if (inverted)
     {
-        g.setColour (ink());
+        g.setColour (select());
         g.fillRect (area.reduced (1, 0));
     }
 
@@ -241,8 +255,9 @@ void ThemeLook::drawTextEditorOutline (Graphics& g, int w, int h, juce::TextEdit
 void ThemeLook::drawTooltip (Graphics& g, const String& s, int w, int h)
 {
     g.fillAll (paper());
-    g.setColour (ink());
+    g.setColour (line());
     g.drawRect (0, 0, w, h, rule());
+    g.setColour (ink());
     const auto lines = juce::StringArray::fromLines (s);
     for (int i = 0; i < lines.size(); ++i)
         text (g, lines[i], 8, { 0, 5 + i * 16, w, 16 });
@@ -330,13 +345,13 @@ void ParamSlider::paint (Graphics& g)
 
     g.setColour (active ? ink() : dim());
     text (g, param.name, 0, row);
-    g.setColour (ink());
+    g.setColour (signal());
     text (g, repeat ("━", at), (float) t.getX(), row, fontSize, bold);
     const auto knob = (float) t.getX() + cell() * (float) at;
     icon (g, utf ("●"), { knob, (float) row.getY(), cell(), (float) row.getHeight() });
     g.setColour (active ? dim() : faint());
     text (g, repeat ("─", cells - at - 1), knob + cell(), row, fontSize, bold);
-    g.setColour (ink());
+    g.setColour (value());
     textRight (g, param.text(), (float) getWidth(), row);
 }
 
@@ -388,13 +403,14 @@ void LevelMeter::paint (Graphics& g)
     const auto eighths = juce::jmax (0, shownEighths);
     const auto full = eighths / 8;
 
-    g.setColour (dim());
+    g.setColour (label == "LIM" && scheme > blackOnWhite ? alert() : dim());
     text (g, label, 0, row);
     g.setColour (faint());
     text (g, repeat ("·", cells), x, row);
-    g.setColour (ink());
+    g.setColour (signal());
     text (g, repeat ("█", full) + (full < cells ? utf (parts[eighths % 8]) : String()), x, row);
     if (shownHold > full && shownHold <= cells)
         text (g, utf ("│"), x + cell() * (float) juce::jmin (cells - 1, shownHold), row);
+    g.setColour (value());
     textRight (g, shownDb < -60 ? String ("-inf") : String (shownDb), (float) getWidth(), row);
 }

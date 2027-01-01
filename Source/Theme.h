@@ -4,17 +4,34 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
-/** Black and white, thin lines, Geist Mono, and controls drawn with text. */
+/** Black and white or a colour scheme, thin lines, Geist Mono, and controls drawn with text. */
 namespace theme
 {
-    extern bool light;      // black on white instead of white on black
+    struct Scheme
+    {
+        const char* name;       // also in the settings file
+        juce::uint32 paper, ink, line, select, title, signal, value, on, alert;
+    };
+    enum { whiteOnBlack, blackOnWhite };                        // the first two schemes
+    extern const std::vector<Scheme> schemes;
+    extern int scheme;
 
     extern bool bold;       // thicker lines and larger icons, for displays with large pixels
 
-    inline juce::Colour paper() { return light ? juce::Colours::white : juce::Colours::black; }
-    inline juce::Colour ink()   { return light ? juce::Colours::black : juce::Colours::white; }
+    inline juce::Colour paper()  { return juce::Colour (schemes[(size_t) scheme].paper); }
+    inline juce::Colour ink()    { return juce::Colour (schemes[(size_t) scheme].ink); }
+    inline juce::Colour line()   { return juce::Colour (schemes[(size_t) scheme].line); }       // frames and rules
+    inline juce::Colour select() { return juce::Colour (schemes[(size_t) scheme].select); }     // behind what is selected
+    inline juce::Colour title()  { return juce::Colour (schemes[(size_t) scheme].title); }
+    inline juce::Colour signal() { return juce::Colour (schemes[(size_t) scheme].signal); }     // cables, meters, sliders
+    inline juce::Colour value()  { return juce::Colour (schemes[(size_t) scheme].value); }
+    inline juce::Colour on()     { return juce::Colour (schemes[(size_t) scheme].on); }         // behind "ON"
+    inline juce::Colour alert()  { return juce::Colour (schemes[(size_t) scheme].alert); }
     inline juce::Colour dim()   { return ink().withAlpha (bold ? 0.78f : 0.62f); }     // secondary text
     inline juce::Colour faint() { return ink().withAlpha (bold ? 0.45f : 0.28f); }     // rules, grid, empty cells
+
+    /** Cables without signal: never brighter than those with signal. */
+    inline juce::Colour idle()   { return scheme <= blackOnWhite ? dim() : signal().withAlpha (bold ? 0.6f : 0.5f); }
 
     constexpr float radius = 4.0f;
     constexpr float fontSize = 12.0f;

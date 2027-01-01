@@ -118,6 +118,13 @@ private:
         void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
     };
 
+    static void chooseScheme (MainComponent& m, const juce::StringArray& args)
+    {
+        for (size_t i = 0; i < theme::schemes.size(); ++i)
+            if (args.contains ("--scheme") && args[args.indexOf ("--scheme") + 1] == theme::schemes[i].name)
+                m.setScheme ((int) i);
+    }
+
     /** Input > board (gate, NAM, cab) > output */
     static NodeID boardRig (MainComponent& m)
     {
@@ -181,7 +188,8 @@ private:
         if (args.contains ("--bent"))
             m.setBentCables (true);
         if (args.contains ("--light"))
-            m.setLight (true);
+            m.setScheme (theme::blackOnWhite);
+        chooseScheme (m, args);
 
         juce::Timer::callAfterDelay (700, [&m, image, args]
         {
@@ -303,6 +311,7 @@ private:
         m.getCanvas().showAll();
         if (args.contains ("--bold"))
             m.setBold (true);
+        chooseScheme (m, args);
         liveWindow = std::make_unique<LiveWindow> (m, 1);
         juce::Timer::callAfterDelay (7500, [this] { liveWindow.reset(); quit(); });
     }
@@ -666,10 +675,50 @@ private:
             }
             shape->setSelectedItemIndex (1, juce::sendNotificationSync);
             colours->setSelectedItemIndex (1, juce::sendNotificationSync);
-            check (canvas.getSignalStyle() == Canvas::Signal::waves && canvas.hasBentCables() && theme::light, "choices apply at once");
+            check (canvas.getSignalStyle() == Canvas::Signal::waves && canvas.hasBentCables() && theme::scheme == theme::blackOnWhite, "choices apply at once");
             m.keyPressed (juce::KeyPress ('b', juce::ModifierKeys::commandModifier, 0));
             check (shape->getSelectedItemIndex() == 0, "shortcuts update the panel");
-            colours->setSelectedItemIndex (0, juce::sendNotificationSync);
+            // Every scheme: remembered, and readable everywhere.
+            const auto contrast = [] (juce::Colour a, juce::Colour b)
+            {
+                const auto brightness = [] (juce::Colour c)
+                {
+                    const auto linear = [] (float v) { return v <= 0.04045f ? v / 12.92f : std::pow ((v + 0.055f) / 1.055f, 2.4f); };
+                    return 0.2126f * linear (c.getFloatRed()) + 0.7152f * linear (c.getFloatGreen()) + 0.0722f * linear (c.getFloatBlue());
+                };
+                const auto x = brightness (a), y = brightness (b);
+                return (juce::jmax (x, y) + 0.05f) / (juce::jmin (x, y) + 0.05f);
+            };
+            const auto invert = [&] { m.keyPressed (juce::KeyPress ('i', juce::ModifierKeys::commandModifier, 0)); };
+            for (int i = colours->getNumItems(); --i >= 0;)     // ends with white on black
+            {
+                colours->setSelectedItemIndex (i, juce::sendNotificationSync);
+                const bool applied = theme::scheme == i;
+                m.saveSession();
+                {
+                    MainComponent next (data);
+                    check (applied && theme::scheme == i, "colours remembered: " + colours->getText());
+                }
+                float text = 99;
+                for (auto c : { theme::ink(), theme::title(), theme::signal(), theme::value(), theme::alert(), theme::select(), theme::on(), theme::paper().overlaidWith (theme::dim()) })
+                    text = juce::jmin (text, contrast (c, theme::paper()));
+                const auto lines = contrast (theme::line(), theme::paper());
+                check (text >= 4.0f && lines >= 3.0f, "and readable: text " + juce::String (text, 1) + ", lines " + juce::String (lines, 1));
+                if (i != theme::blackOnWhite)
+                {
+                    invert();
+                    const bool white = theme::scheme == theme::blackOnWhite;
+                    m.saveSession();
+                    {
+                        MainComponent next (data);      // also after a restart
+                        next.keyPressed (juce::KeyPress ('i', juce::ModifierKeys::commandModifier, 0));
+                        check (white && theme::scheme == i, "cmd I, restart and back");
+                    }
+                    theme::scheme = theme::blackOnWhite;
+                    invert();
+                    check (theme::scheme == i, "cmd I and back");
+                }
+            }
             for (const bool bold : { true, false })
             {
                 lines->setSelectedItemIndex (bold ? 1 : 0, juce::sendNotificationSync);

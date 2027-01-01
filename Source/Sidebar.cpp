@@ -203,7 +203,7 @@ void Sidebar::resized()
 void Sidebar::paint (juce::Graphics& g)
 {
     g.fillAll (theme::paper());
-    g.setColour (theme::ink());
+    g.setColour (theme::line());
     g.fillRect (getWidth() - theme::rule(), 0, theme::rule(), getHeight());
 
     if (tab != blocks)
@@ -245,7 +245,7 @@ void Sidebar::paintListBoxItem (int index, juce::Graphics& g, int w, int h, bool
 
     if (r.header)
     {
-        g.setColour (theme::ink());
+        g.setColour (theme::title());
         const auto name = theme::shorten (r.text.isEmpty() ? String ("other") : r.text, cells - 6);
         theme::text (g, utf ("┌ ") + name, 0, area, theme::fontSize, true);
         g.setColour (theme::faint());
@@ -255,7 +255,7 @@ void Sidebar::paintListBoxItem (int index, juce::Graphics& g, int w, int h, bool
 
     if (isSelected)
     {
-        g.setColour (theme::ink());
+        g.setColour (theme::select());
         g.fillRoundedRectangle (area.toFloat().withTrimmedLeft (theme::cell() * 3 - 3).withTrimmedRight (4), 3);
     }
 

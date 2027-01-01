@@ -102,10 +102,18 @@ A switch keeps its keys when others are removed.
 - **Move around:** scroll to zoom, drag the background to move. The canvas has no edges.
 - **Tidy up:** `cmd L` arranges the blocks, `cmd 0` shows everything.
 - **On a standard (not Retina) display:** `settings` > `lines` > `bold` draws thicker lines and larger icons.
-- **Change the look:** `cmd B` for straight or bent cables, `cmd I` for black on white. Sound can travel along the cables
+- **Change the colours:** `settings` > `colours` has white on black, black on white, Monokai, Twilight, Dracula, Nord and Gruvbox.
+  `cmd I` switches to black on white and back.
+- **Change the cables:** `cmd B` for straight or bent ones. Sound can travel along the cables
   as [waves or circles](#cables).
 
 ![A pedalboard with bold lines and large icons](docs/images/bold.png)
+
+Monokai, Twilight and Dracula:
+
+![Monokai](docs/images/monokai.png)
+![Twilight](docs/images/twilight.png)
+![Dracula](docs/images/dracula.png)
 
 ## Get low latency
 
@@ -156,7 +164,7 @@ A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides 
 | `cmd Z`, `shift cmd Z` | undo, redo |
 | `cmd N`, `cmd O`, `cmd S` | new, open, save |
 | `cmd L`, `cmd 0` | arrange, show everything |
-| `cmd B`, `cmd I` | straight or bent cables, black on white |
+| `cmd B`, `cmd I` | straight or bent cables, black on white and back |
 | `cmd ,` | settings |
 | scroll, `shift` + scroll | zoom, move |
 

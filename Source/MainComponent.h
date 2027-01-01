@@ -6,7 +6,8 @@
 /** How things look, as chosen by the user. */
 struct ViewOptions
 {
-    bool light = false, bold = false, bentCables = false;
+    int scheme = 0;             // of theme::schemes
+    bool bold = false, bentCables = false;
     Canvas::Signal signal = Canvas::Signal::waves;
 };
 
@@ -58,7 +59,7 @@ public:
     bool loadRig (const juce::XmlElement&, bool withPlugins, const juce::String& document);
     void newRig (int layout);       // 0 linear, 1 parallel, 2 left/right
     void saveSession();
-    void setLight (bool);
+    void setScheme (int);
     void setBold (bool);
     void setBentCables (bool);
     void setSignalStyle (Canvas::Signal);
@@ -81,7 +82,7 @@ public:
 private:
     struct EditorWindow;
     enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, remove, arrange, showAll,
-                   invert, bolder, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstRecent = 100 };
+                   invert, bolder, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstScheme = 60, firstRecent = 100 };
 
     void timerCallback() override;
     void run (int command);
@@ -93,7 +94,7 @@ private:
     bool writeRig (const juce::File&);
     void edited();
     void updateBar();
-    ViewOptions viewOptions() const { return { theme::light, theme::bold, canvas.hasBentCables(), canvas.getSignalStyle() }; }
+    ViewOptions viewOptions() const { return { theme::scheme, theme::bold, canvas.hasBentCables(), canvas.getSignalStyle() }; }
     void refreshPanel();
     void themeChanged();
     void activate (const juce::String& item);
@@ -101,6 +102,7 @@ private:
     juce::Array<juce::File> rigFiles() const;
 
     juce::File folder;
+    int darkScheme = theme::whiteOnBlack;       // to return to after black on white
     ThemeLook look;
     std::unique_ptr<juce::PropertiesFile> settings;
     PluginCatalog catalog;

@@ -19,5 +19,8 @@ shot switches  --size 1360x500 --switch --bent &
 shot compact   --size 1200x440 --switch --small --light &
 shot circles   --size 1360x500 --parallel --circles &
 shot bold      --size 1360x420 --board --bold &
+for scheme in monokai twilight dracula; do
+    shot $scheme --size 1360x500 --parallel --scheme $scheme &
+done
 shot settings  --size 1100x600 --settings &
 wait
