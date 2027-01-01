@@ -1,5 +1,7 @@
 # Building NamRig
 
+**English** · [Русский](building.ru.md)
+
 The first build downloads JUCE 9.0.7, NeuralAmpModelerCore 0.6.2 and LAME 3.100.
 
 ## macOS
