@@ -58,6 +58,8 @@ public:
     void update (const LooperProcessor&);
     int wantedHeight() const { return juce::jmax (1, (int) tracks.size()) * trackHeight; }
     juce::String text (int track = 0) const { return track < (int) tracks.size() ? tracks[(size_t) track].label : "empty"; }
+    /** Bars are counted before the recording begins. */
+    bool waits() const { return std::any_of (tracks.begin(), tracks.end(), [] (auto& t) { return t.now.wait > 0; }); }
     int slotAt (int y) const { return juce::isPositiveAndBelow (y / trackHeight, (int) tracks.size()) ? tracks[(size_t) (y / trackHeight)].now.slot : -1; }
     juce::Rectangle<int> boxOf (int track) const;
     juce::Rectangle<int> removeButton (int track) const { return boundsOf (track).removeFromRight (16); }

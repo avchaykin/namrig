@@ -517,6 +517,9 @@ bool MainComponent::loadRig (const juce::XmlElement& xml, bool withPlugins, cons
         canvas.makeRoomForLists();
     if (const int version = rig["version"]; version == 3 || version == 4)       // before, all sizes are corrected above
         canvas.makeRoomForSquares();
+    if ((int) rig["version"] < 6)
+        canvas.makeRoomForStart();
+    canvas.sync();
     return true;
 }
 

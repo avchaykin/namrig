@@ -131,7 +131,7 @@ private:
     juce::Point<int> snapped (juce::Point<int>) const;
     /** For blocks: the middle of the sides is on the grid, so that cables can be straight. */
     juce::Point<int> snapped (juce::Point<int> topLeft, int height) const;
-    void keepMiddle (NodeID, int heightBefore);
+    void keepMiddle (NodeID, int heightBefore, double part = 0.5);
     NodeView* view (NodeID) const;
     NodeView* viewAt (juce::Point<int>) const;
     std::unique_ptr<RigProcessor> make (const juce::String& what);
@@ -151,6 +151,7 @@ public:
     void moveBehind (const std::vector<Cable>&, int distance);
     void makeRoomForLists();        // of the last recordings
     void makeRoomForSquares();      // of small switches
+    void makeRoomForStart();        // of recordings, in loopers
 private:
     void reshape (NodeID, const std::function<void()>& change);
     void remove (NodeID, bool joinNeighbours);

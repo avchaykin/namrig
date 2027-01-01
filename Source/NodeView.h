@@ -23,9 +23,10 @@ public:
     //=== Minimal form: only the name and the ports ============================
     static constexpr int nodeSize = 36;     // a circle
     bool isNode() const { return proc() != nullptr && proc()->kind == "node"; }
-    static constexpr int collapsedWidth = 156, portPitch = 16, squarePitch = 22, square = 20;
+    static constexpr int collapsedWidth = 156, portPitch = 16, squarePitch = 22, square = 20, muteWidth = 50;
     void setCollapsed (bool);
     static int cardWidthFor (const Engine&, NodeID);
+    static constexpr int startHeight = rowHeight + 4;       // of the choice how recordings start
     static constexpr int listHeight = recordings::shown * (rowHeight + 2) + 10;      // of the last recordings
     static int cardWidthOf (const juce::String& kind) { return LooperProcessor::isKind (kind) ? 324 : kind == "spectrum" ? 516 : kind == "node" ? nodeSize : cardWidth; }
 

@@ -75,6 +75,7 @@ struct LooperProcessor::Track
         bool dubs = false, replaces = false, open = true;
         int64 from = 0, to = 0, head = 0, base = 0;     // base: where the loop begins
         int64 last = 0, end = 0;        // of a new track: what was played, and its length with the silence behind it
+        bool counted = false;           // it begins after some bars of clicks
         int latency = 0;
         int fadeIn = 0, fadeOut = 0;
     };
@@ -156,7 +157,7 @@ struct LooperProcessor::Track
     //=== For the display ======================================================
     std::atomic<State> state { State::empty };
     std::atomic<int> shownChannel { 0 }, shownOrder { 0 };
-    std::atomic<int64> shownLength { 0 }, shownFilled { 0 }, shownBox { 0 }, shownOffset { 0 }, shownPosition { 0 }, shownBar { 0 }, shownStop { -1 }, shownStripe { 0 }, shownPhase { 0 };
+    std::atomic<int64> shownLength { 0 }, shownFilled { 0 }, shownBox { 0 }, shownOffset { 0 }, shownPosition { 0 }, shownBar { 0 }, shownStop { -1 }, shownStripe { 0 }, shownPhase { 0 }, shownWait { 0 };
     std::atomic<bool> shownCuts { false };
     std::atomic<int> beats { 0 }, version { 0 }, savedVersion { 0 };
     std::atomic<bool> busy { false };       // the writer is at work, maybe until the next beat
@@ -194,6 +195,7 @@ LooperProcessor::LooperProcessor (int n)
     snap = &addChoice ("snap", "Snap", { "off", "to beats", "to bars" }, 0);
     live = &addChoice ("live", "Live input", channels == 1 ? juce::StringArray { "off", "on" }
                                                          : juce::StringArray { "off", "through the selected channel", "each through its channel" }, 1);
+    start = &addChoice ("start", "Recording starts", { "at once", "after 1 bar of clicks", "after 2 bars of clicks", "after 4 bars of clicks" }, 0);
     click = &addParam ("click", "Click level", "dB", -60, 0, -12, -20);
     clickStarts = &addChoice ("clicks", "Click starts", { "from first rec", "always" }, 0);
     clicking = &addToggle ("clicking", "Click", false);
@@ -390,7 +392,7 @@ std::vector<LooperProcessor::Picture> LooperProcessor::tracksOf (int channel) co
         if (state == State::empty || t.shownChannel != channel)
             continue;
         Picture p { i, state, juce::jmax ((int64) 1, t.shownLength.load()), t.shownFilled, juce::jmax ((int64) 1, t.shownBox.load()),
-                    t.shownOffset, 0, juce::jmax ((int64) 1, loops->beat.load()), t.shownBar, t.shownStop, t.shownCuts, t.shownStripe, t.shownPhase, t.beats, t.version };
+                    t.shownOffset, 0, juce::jmax ((int64) 1, loops->beat.load()), t.shownBar, t.shownStop, t.shownCuts, t.shownStripe, t.shownPhase, t.shownWait, t.beats, t.version };
         p.position = juce::jlimit ((int64) 0, p.box, t.shownPosition.load());
         found.push_back ({ t.shownOrder, p });
     }
@@ -683,22 +685,23 @@ float LooperProcessor::history (int channel, int side, int64 time) const
     return ring[(size_t) ((channel * 2 + side) * ringSize + (time & (ringSize - 1)))];
 }
 
-void LooperProcessor::begin (Track& t, int channel, int64 from)
+void LooperProcessor::begin (Track& t, int channel, int64 from, bool counted)
 {
     problem = Problem::none;
     t.channel = channel;
     t.order = ++loops->orders;
     t.hasBefore = false;
-    t.whole = clickMode() != Click::off;
+    t.whole = counted || clickMode() != Click::off;
     t.loop = 0;
     t.numSessions = 1;
     auto& s = t.sessions[0];
     s = {};
     s.from = s.head = from;
+    s.counted = counted;
     s.latency = latency;
 }
 
-void LooperProcessor::dub (Track& t, int64 from, int64 ramp)
+void LooperProcessor::dub (Track& t, int64 from, int64 ramp, bool counted)
 {
     if (t.numSessions >= (int) t.sessions.size())
         return;
@@ -709,6 +712,7 @@ void LooperProcessor::dub (Track& t, int64 from, int64 ramp)
     s.from = s.head = from - ramp;      // at full level when the beat comes
     s.fadeIn = s.fadeOut = fade;
     s.base = t.start;
+    s.counted = counted;
     s.latency = latency;
 }
 
@@ -875,17 +879,38 @@ void LooperProcessor::pressRecord (int channel, int64 now)
     for (auto& t : l.track)
         if (t.channel == channel && t.isOpen())
         {
-            finish (t, now);
+            if (t.sessions[(size_t) t.numSessions - 1].counted && counts (now))
+                halt (channel, now);        // never mind, and nothing plays either
+            else
+                finish (t, now);
             return;
         }
+
+    // The bars are counted in what is heard, so the first beat behind them is in time with the last click.
+    const bool counted = start->get() > 0.5f && ! sounds (channel);
+    const auto first = counted ? afterCount (channel, now) : 0;
+    if (counted)
+        countTo = first;
 
     const auto heard = now - latency;
     if (auto* below = lowest (channel))
     {
         if (! sounds (channel))
-            pressPlay (channel, now);
+            pressPlay (channel, now, counted ? first : now);
         const auto& s = below->sessions[0];
         const bool closes = below->isNew() && heard < s.last;       // the next one begins right behind it
+        if (counted)
+        {
+            const auto from = closes ? juce::jmax (first, s.last) : first;
+            if (modeOf (channel) != Mode::overtrack)
+                dub (*below, from, fade, true);
+            else if (const auto loop = shortestLoop (channel); auto* t = claim())
+            {
+                begin (*t, channel, from, true);
+                t->loop = loop;
+            }
+            return;
+        }
         if (modeOf (channel) != Mode::overtrack)
         {
             auto from = closes ? s.last : recent (nearest (heard), now);
@@ -904,11 +929,7 @@ void LooperProcessor::pressRecord (int channel, int64 now)
             return;
         }
         const auto from = closes ? s.last : recent (nearest (heard), now);
-        auto loop = below->length;
-        for (auto& t : l.track)
-            if (t.channel == channel && t.isLoop())
-                loop = juce::jmin (loop, t.length);
-        if (auto* t = claim())
+        if (const auto loop = shortestLoop (channel); auto* t = claim())
         {
             begin (*t, channel, from);
             t->loop = loop;
@@ -921,7 +942,17 @@ void LooperProcessor::pressRecord (int channel, int64 now)
     if (t == nullptr)
         return;
     auto from = heard;
-    if (fixed)
+    if (counted)
+    {
+        from = first;
+        if (! othersSound (channel) && ! beatIsFree())
+        {
+            for (auto& other : l.track)
+                moveStart (other, from - l.origin, now);
+            l.origin = from;
+        }
+    }
+    else if (fixed)
     {
         if ((unit() > 0 || clickMode() != Click::off) && ! othersSound (channel) && ! beatIsFree())
         {
@@ -938,7 +969,44 @@ void LooperProcessor::pressRecord (int channel, int64 now)
         l.origin = heard;
         clickStart = now;
     }
-    begin (*t, channel, from);
+    begin (*t, channel, from, counted);
+}
+
+/** When a recording begins that is counted in. */
+int64 LooperProcessor::afterCount (int channel, int64 now) const
+{
+    if (counts (now))
+        return countTo;         // together with the other channel
+    const auto& l = *loops;
+    const auto beat = l.beat.load (std::memory_order_relaxed), bar = beat * 4;
+    const auto count = bar << juce::jlimit (0, 2, juce::roundToInt (start->get()) - 1);
+    bool inBeats = unit() > 0 || clickMode() != Click::off;
+    for (auto& t : l.track)
+        inBeats = inBeats || (t.length > 0 && t.beats > 0);
+    if (! inBeats || (! othersSound (channel) && ! beatIsFree()))
+        return now + count;
+    const auto since = wrap (now - l.origin, bar);
+    return now - since + (since * 2 > beat ? bar : 0) + count;      // whole bars, from the next one on, or from one that has just begun
+}
+
+/** Are bars being counted at this time? */
+bool LooperProcessor::counts (int64 time) const
+{
+    if (time >= countTo)
+        return false;
+    for (auto& t : loops->track)
+        if (t.isOpen() && t.sessions[(size_t) t.numSessions - 1].counted && t.sessions[(size_t) t.numSessions - 1].from + fade >= countTo)
+            return true;
+    return false;
+}
+
+int64 LooperProcessor::shortestLoop (int channel) const
+{
+    int64 shortest = 0;
+    for (auto& t : loops->track)
+        if (t.channel == channel && t.isLoop())
+            shortest = shortest == 0 ? t.length : juce::jmin (shortest, t.length);
+    return shortest;
 }
 
 void LooperProcessor::halt (int channel, int64 now)
@@ -951,7 +1019,8 @@ void LooperProcessor::halt (int channel, int64 now)
         }
 }
 
-void LooperProcessor::pressPlay (int channel, int64 now)
+/** From now on, or from a beat that is still to come. */
+void LooperProcessor::pressPlay (int channel, int64 now, int64 from)
 {
     auto& l = *loops;
     if (sounds (channel))
@@ -962,7 +1031,7 @@ void LooperProcessor::pressPlay (int channel, int64 now)
     if (lowest (channel) == nullptr)
         return;
 
-    const auto shift = now - beginningOf (l, channel);
+    const auto shift = from - beginningOf (l, channel);
     if (! othersSound (channel) && ! beatIsFree())
     {
         // Everything is silent: begin with the beginning. The loops stay aligned to each other.
@@ -978,7 +1047,7 @@ void LooperProcessor::pressPlay (int channel, int64 now)
         if (t.channel == channel && t.isLoop())
         {
             t.playing = true;
-            t.playFrom = now;
+            t.playFrom = from;
         }
 }
 
@@ -1103,7 +1172,7 @@ void LooperProcessor::perform (int action, int64 now)
     switch (action % actionsPerChannel)
     {
         case record: pressRecord (channel, now); break;
-        case play:   pressPlay (channel, now); break;
+        case play:   pressPlay (channel, now, now); break;
         default:
             for (auto& t : loops->track)
                 if (t.channel == channel)
@@ -1296,9 +1365,10 @@ void LooperProcessor::render (juce::AudioBuffer<float>& b)
     bool running = beatIsFree();
     for (auto& t : l.track)
         running = running || t.playing || t.isOpen();
-    const bool clicking = running && clickMode() != Click::off && click->get() > click->min;
+    const bool counting = counts (l.time), audible = click->get() > click->min;
+    const bool clicking = running && clickMode() != Click::off && audible;
     clickLevel.update (*click);
-    if (clicking || clickGate > 0)
+    if (clicking || (counting && audible) || clickGate > 0)
     {
         const auto to = (outs >> clickPort & 1) != 0 ? clickPort : sourceOf (ownOuts, 0);
         auto *left = b.getWritePointer (to * 2), *right = b.getWritePointer (to * 2 + 1);
@@ -1306,12 +1376,14 @@ void LooperProcessor::render (juce::AudioBuffer<float>& b)
         const auto length = (int64) (rate * 0.04);
         for (int k = 0; k < n; ++k)
         {
-            auto since = wrap (l.time + k - l.origin, beat * 4);
+            const bool inCount = counting && l.time + k < countTo;
+            const bool on = clicking || (inCount && audible);
+            auto since = wrap (l.time + k - (inCount ? countTo : l.origin), beat * 4);
             // The beat began when the player heard it, which was before the button got here: the first click is late.
             if (const auto first = l.time + k - clickStart; clickStart >= 0 && first >= 0 && first < length)
                 since = first;
             const auto at = since % beat;
-            clickGate = ! clicking ? juce::jmax (0.0f, clickGate - step) : at == 0 ? 1.0f : juce::jmin (1.0f, clickGate + step);
+            clickGate = ! on ? juce::jmax (0.0f, clickGate - step) : at == 0 ? 1.0f : juce::jmin (1.0f, clickGate + step);
             const auto g = clickLevel.next() * clickGate;
             if (at < length)
             {
@@ -1326,11 +1398,14 @@ void LooperProcessor::render (juce::AudioBuffer<float>& b)
         clickLevel.v.skip (n);      // ready for the next first click
 
     l.time += n;
-    shownBeat = ! running ? -1 : (int) (wrap (l.time - latency - l.origin, l.beat * 4) / l.beat);
+    const auto left = counts (l.time) ? countTo - l.time : 0;
+    shownCount = (int) ((left + l.beat - 1) / l.beat);
+    shownBeat = ! running ? -1 : (int) (wrap (left > 0 ? -left : l.time - latency - l.origin, l.beat * 4) / l.beat);
     for (auto& t : l.track)
     {
         t.stop = stopOf (t, l.time - latency);
         t.shownCuts = t.stop >= 0 && t.stop < l.time - latency;
+        t.shownWait = left > 0 && t.isOpen() && t.sessions[(size_t) t.numSessions - 1].counted ? left : 0;
     }
     publish (l);
 }

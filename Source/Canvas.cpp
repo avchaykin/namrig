@@ -627,14 +627,14 @@ void Canvas::reshape (NodeID id, const std::function<void()>& change)
     sync();
 }
 
-/** A block that changes its height does so around the middle, where its cables are. */
-void Canvas::keepMiddle (NodeID id, int heightBefore)
+/** A block that changes its height does so around the middle, where its cables are, or around another part of it. */
+void Canvas::keepMiddle (NodeID id, int heightBefore, double part)
 {
     auto& engine = app.engine;
     auto at = engine.getPosition (id);
     const auto top = at.y;
     const auto height = view (id)->getHeight();
-    at.y += (heightBefore - height) / 2;
+    at.y += juce::roundToInt ((heightBefore - height) * part);
 
     // Only what is below makes room.
     for (bool moved = true; moved;)
@@ -694,6 +694,24 @@ void Canvas::makeRoomForSquares()
                 fromTop.insert ({ y, id });
     for (auto& [y, id] : fromTop)
         keepMiddle (id, view (id)->getHeight() - more);
+}
+
+void Canvas::makeRoomForStart()
+{
+    sync();
+    std::multimap<int, NodeID> fromTop;
+    for (auto id : app.engine.getNodes())
+        if (LooperProcessor::isKind (app.engine.get (id)->kind) && ! app.engine.isCollapsed (id))
+            fromTop.insert ({ app.engine.getPosition (id).y, id });
+    for (auto& [y, id] : fromTop)
+    {
+        int port = app.engine.get (id)->numInPorts;
+        for (auto& c : app.engine.getCables())
+            if (c.dst == id)
+                port = juce::jmin (port, c.dstPort);
+        const auto count = app.engine.get (id)->numInPorts;
+        keepMiddle (id, view (id)->getHeight() - NodeView::startHeight, port < count ? (2 * port + 1) / (2.0 * count) : 0.5);
+    }
 }
 
 void Canvas::toggleVertical (NodeID board)

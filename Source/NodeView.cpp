@@ -386,11 +386,13 @@ int NodeView::cardWidthFor (const Engine& e, NodeID id)
     return boardMargin * 2 + (e.isVertical (id) ? widest + footGap + footWidth : sum);
 }
 
-/** A small switch still has its buttons: squares beside the ports. */
+/** A small switch still has its buttons: squares beside the ports. A small volume can be muted. */
 void NodeView::showControls()
 {
     for (auto* b : positions)
         b->setVisible (true);
+    if (mute != nullptr)
+        mute->setVisible (true);
 }
 
 void NodeView::setCollapsed (bool shouldBe)
@@ -552,6 +554,8 @@ void NodeView::resized()
             for (int i = 0; i < positions.size(); ++i)
                 positions[i]->setBounds (Rectangle<int> (square, square)
                     .withCentre ({ sw->choosesInput ? card().getX() + margin + square / 2 : card().getRight() - margin - square / 2, portOffset (sw->choosesInput, i) }));
+        if (mute != nullptr)
+            mute->setBounds (card().withTrimmedRight (margin).removeFromRight (muteWidth).withSizeKeepingCentre (muteWidth, square));
         return;
     }
     auto header = card().removeFromTop (headerHeight).reduced (3);
@@ -577,7 +581,7 @@ void NodeView::resized()
         auto line = area.removeFromTop (r.height);
         area.removeFromTop (2 + r.gap);
         if (r.label.isNotEmpty())
-            line.removeFromLeft (r.label == "device" ? 56 : r.label == "click" || r.label == "snap" || r.label == "live" ? 42 : 34);
+            line.removeFromLeft (r.label == "device" ? 56 : r.label == "click" || r.label == "snap" || r.label == "start" || r.label == "live" ? 42 : 34);
 
         int fixed = 0, flexible = 0;
         for (auto& [c, w] : r.items)
@@ -986,11 +990,14 @@ void NodeView::buildLooper()
     live.setTooltip (channels > 1 ? "Where your guitar is heard while you play: through the output of the channel whose number is selected.\nOff if it also reaches the output another way"
                                   : "Passes your guitar on, as when nothing is recorded.\nOff if it also reaches the output another way");
     rows.push_back ({ { { &live, 0 } }, "live", 2 });
+    auto& starts = choice ("start");
+    starts.setTooltip ("When you press rec in a channel that is silent: recording starts at once, or some bars later, so that you can get ready.\nYou hear them as clicks. Press rec again to cancel");
+    rows.push_back ({ { { &starts, 0 } }, "start", 2 });
     auto& snap = choice ("snap");
-    snap.setTooltip ("Recordings begin and end at the closest beat: what was played after it is cut off.\nThe first recording starts at once, unless the click is always on");
+    snap.setTooltip ("Recordings begin and end at the closest beat: what was played after it is cut off.\nThe first recording sets the beat, unless the click is always on");
     auto* clicking = button (L::toggleClick, "Click on or off");
     auto& clicks = choice ("clicks");
-    clicks.setTooltip ("When the click begins.\nFrom first rec: the beat and the click begin when you press rec, and stop with the loops.\nAlways: recordings join the click that is already going.\nWith a click, loops are always whole beats long");
+    clicks.setTooltip ("When the click begins.\nFrom first rec: the beat and the click begin when you press rec, and stop with the loops.\nAlways: recordings join the click that is already going.\nWith a click, or bars counted before rec, loops are always whole beats long");
     auto& click = slider ("click", false);
     click.setTooltip ("How loud the click is. It leaves through port C, or with loop 1 if nothing is connected there");
     rows.push_back ({ { { &snap, 126 }, { clicking, 0 } }, "snap", 2 });
@@ -1060,7 +1067,7 @@ void NodeView::refreshLooper()
         };
         const bool empty = state == L::State::empty;
         set (L::actionOf (i, L::record), records ? "end" : empty || mode == L::Mode::overtrack ? "rec" : mode == L::Mode::overwrite ? "over" : "dub",
-             records ? "Ends the recording, and the loop goes on playing" : empty ? "Records a loop" : mode == L::Mode::overtrack ? "Records another track"
+             display.waits() ? "Cancels the recording before it begins" : records ? "Ends the recording, and the loop goes on playing" : empty ? "Records a loop" : mode == L::Mode::overtrack ? "Records another track"
                      : mode == L::Mode::overwrite ? "Records over the lowest track, in place of it" : "Records another layer on the lowest track", records, true);
         set (L::actionOf (i, L::play), sounds ? "stop" : "play", sounds ? "Stops this channel" : "Plays this channel", false, ! empty);
         set (L::actionOf (i, L::clear), "clear", "Removes all tracks of this channel", false, ! empty);
@@ -1141,12 +1148,15 @@ void NodeView::refreshLooper()
         now = {};
         if (p->beatNow() >= 0)
         {
-            now = "beat ";
+            now = p->countsDown() > 0 ? "count " : "beat ";
             for (int i = 0; i < 4; ++i)
                 now << utf (i == p->beatNow() ? "●" : "○") << " ";
             now << " ";
         }
-        now << String (p->tempo(), 1) << " bpm" << (p->beatNow() >= 0 ? "" : p->hasLoops() ? ", the beat starts with play" : ", beat 1 starts with rec");
+        if (const int left = p->countsDown(); left > 0)
+            now << "recording starts in " << left << (left == 1 ? " beat" : " beats");
+        else
+            now << String (p->tempo(), 1) << " bpm" << (p->beatNow() >= 0 ? "" : p->hasLoops() ? ", the beat starts with play" : ", beat 1 starts with rec");
     }
     if (const auto problem = p->errorText(); now != info || problem != error)
     {
@@ -1329,11 +1339,13 @@ void NodeView::paintCollapsed (juce::Graphics& g)
 
     auto text = c.reduced (margin, 0);
     const auto* sw = dynamic_cast<SwitchProcessor*> (p);
-    if (selected && ! positions.isEmpty())      // the buttons need the usual colour behind them
+    if (selected && (mute != nullptr || ! positions.isEmpty()))      // the buttons need the usual colour behind them
     {
         g.setColour (theme::paper());
-        g.fillRoundedRectangle (positions.getFirst()->getBounds().getUnion (positions.getLast()->getBounds()).expanded (2).toFloat(), theme::radius);
+        g.fillRoundedRectangle ((mute != nullptr ? mute->getBounds() : positions.getFirst()->getBounds().getUnion (positions.getLast()->getBounds())).expanded (2).toFloat(), theme::radius);
     }
+    if (mute != nullptr)
+        text.removeFromRight (muteWidth + 8);
     for (const bool input : { true, false })
     {
         if (sw != nullptr && sw->choosesInput == input)

@@ -1976,6 +1976,139 @@ static void testLoopMarks()
         check (b.clicks() == (old > 0) && b.param ("clicks")->on() == (old == 2), "click " + String (old) + " of an older rig");
     }
 
+    // Bars that are counted before the recording. Whoever plays in time with the clicks is in time with the loop.
+    const auto clicksIn = [] (const LoopRig& r, juce::int64 from, juce::int64 to)
+    {
+        std::vector<juce::int64> found;
+        for (auto t = from; t < to; ++t)
+            if (std::abs (r.heard[(size_t) t]) > 0.004f && (found.empty() || t - found.back() > 4800))
+                found.push_back (t);
+        return found;
+    };
+    for (const int latency : { 0, 900 })
+        for (const int choice : { 1, 2, 3 })
+            for (const int click : { 0, 1, 2 })
+                for (const int snap : { 0, 2 })
+                {
+                    L::roundTrip = latency;
+                    LoopRig r;
+                    juce::int64 first = std::numeric_limits<juce::int64>::max();
+                    r.player = [&first, latency] (juce::int64 t) { return t == first + latency || t == first + latency + 24000 * 3 ? 0.5f : 0.0f; };
+                    set (r, "start", (float) choice);
+                    set (r, "snap", (float) snap);
+                    set (r, "click", -30);
+                    setClick (r.l(), click);
+                    r.play (beat * 1.37);
+                    const auto pressed = r.time;
+                    const auto count = bar << (choice - 1);
+                    const auto origin = click == 2 ? [&] { const auto all = clicksIn (r, pressed - beat, pressed); return all.empty() ? pressed : all.front(); }() : pressed;
+                    r.press (0, L::record);
+                    r.play (480);
+                    const auto left = r.l().countsDown();
+                    const auto wait = picture (r, 0).wait;
+                    first = r.time + wait;
+                    const auto what = "latency " + String (latency) + ", choice " + String (choice) + ", click " + String (click) + ", snap " + String (snap) + ": ";
+                    check (click == 2 ? first - pressed - count >= -beat / 2 && first - pressed - count <= bar && (first - origin + 40) % beat < 80 : first == pressed + count, what + "begins after the bars: " + String ((double) (first - pressed) / beat, 3));
+                    check (left == (int) ((wait + beat - 1) / beat), what + String (left) + " beats left");
+                    r.playTo (first);
+                    const auto all = clicksIn (r, pressed + (click == 2 ? beat : 0), first);
+                    bool even = (juce::int64) all.size() >= (first - pressed) / beat - 1;
+                    for (auto t : all)
+                        even = even && (first - t) % beat >= 0 && std::min ((first - t) % beat, beat - (first - t) % beat) < 40;
+                    check (even, what + "a click on each beat: " + String ((int) all.size()));
+                    r.playTo (first + latency + bar * 2 + (juce::int64) (beat * 0.2));
+                    check (click > 0 || clicksIn (r, first + 480, r.time).empty(), what + "no clicks any more if they are off");
+                    r.press (0, L::record);
+                    r.play (bar * 7);
+                    juce::StringArray found;
+                    for (auto t = first + bar * 4; t < first + bar * 6; ++t)
+                        if (std::abs (r.heard[(size_t) t]) > 0.3f)
+                            found.add (String ((double) (t - first - bar * 4) / beat, 4));
+                    check (found.joinIntoString (" ") == "0.0000 3.0000" && picture (r, 0).length == bar * 2, what + "what was played with beat 1 is at the beginning: " + found.joinIntoString (" "));
+                }
+    L::roundTrip = 0;
+
+    // It can be cancelled while it counts.
+    for (const int action : { L::actionOf (0, L::record), L::actionOf (0, L::play), L::actionOf (0, L::clear), (int) L::stopAll })
+        for (const bool loops : { false, true })
+        {
+            LoopRig r;
+            if (loops)
+            {
+                tap (r, 0, L::record, bar);
+                tap (r, 0, L::record, beat);
+                tap (r, 0, L::play, beat);
+            }
+            set (r, "start", 2);
+            set (r, "mode1", action % 2 == 0 ? 2.0f : 0.0f);
+            tap (r, 0, L::record, beat * 2.5);
+            const bool counted = r.l().countsDown() == 6;
+            r.l().press (action);
+            r.play (4800);
+            const auto from = r.time;
+            r.play (bar * 3);
+            double loudest = 0;
+            for (auto t = from; t < r.time; ++t)
+                loudest = juce::jmax (loudest, (double) std::abs (r.heard[(size_t) t]));
+            check (counted && r.l().countsDown() == 0 && loudest < 1.0e-6 && (int) r.l().tracksOf (0).size() == (loops && action != L::actionOf (0, L::clear) ? 1 : 0),
+                   String (action) + (loops ? " with a loop" : "") + ": cancelled, and nothing plays: " + String (loudest, 5));
+        }
+
+    // Loops that were stopped begin with the recording, and the layer is in time with them.
+    for (const int mode : { 0, 1, 2 })
+        for (const int snap : { 0, 2 })
+        {
+            L::roundTrip = 700;
+            LoopRig r;
+            juce::int64 zero = r.time, pulse = -1;
+            r.player = [&zero, &pulse] (juce::int64 t) { return t == zero + 700 + 24000 || t == pulse + 700 ? 0.5f : 0.0f; };
+            set (r, "start", 1);
+            set (r, "snap", (float) snap);
+            tap (r, 0, L::record, bar * 3 + 700);
+            zero += bar;
+            tap (r, 0, L::clear, 4800);
+            zero = r.time + bar;
+            tap (r, 0, L::record, bar * 3 + 700);
+            tap (r, 0, L::record, bar);
+            tap (r, 0, L::play, beat * 1.3);
+            set (r, "mode1", (float) mode);
+            const auto pressed = r.time;
+            pulse = pressed + bar + beat * 2;
+            tap (r, 0, L::record, 480);
+            check (r.l().hasUnsavedLoops() && r.l().countsDown() == 4, "mode " + String (mode) + ": counts, and the loop isn't forgotten");
+            r.playTo (pressed + bar * 3 + 700);
+            tap (r, 0, L::record, bar * 5);
+            juce::StringArray found;
+            for (auto t = pressed + 4800; t < pressed + bar * 7; ++t)
+                if (std::abs (r.heard[(size_t) t]) > 0.3f)
+                    found.add (String ((double) (t - pressed - bar) / beat, 3));
+            const auto expected = mode == 1 ? "1.000 10.000 18.000" : "1.000 9.000 10.000 17.000 18.000";
+            check (found.joinIntoString (" ") == expected, "mode " + String (mode) + ", snap " + String (snap) + ": the loop and the layer: " + found.joinIntoString (" "));
+            L::roundTrip = 0;
+        }
+
+    // With another channel: together if it is counted, too, and on a bar if it plays.
+    {
+        LoopRig r;
+        set (r, "start", 2);
+        set (r, "snap", 2);
+        tap (r, 0, L::record, bar * 0.7);
+        tap (r, 1, L::record, 480);
+        check (picture (r, 0).wait == picture (r, 1).wait && picture (r, 0).wait > 0, "two channels begin together");
+        r.play (bar * 4);
+        check (picture (r, 0).filled == picture (r, 1).filled && picture (r, 0).filled > bar, "and record together");
+        tap (r, 0, L::record, 480);
+        tap (r, 1, L::record, bar * 2.3);
+        tap (r, 2, L::record, 480);
+        const auto wait = picture (r, 2).wait;
+        check (wait > bar * 2 - beat / 2 - 480 && wait <= bar * 3, "the third one waits for its bars: " + String ((double) wait / beat, 2));
+        r.play (bar * 3.5);
+        check (picture (r, 2).bar == 0, "and begins with a bar");
+        // In a channel that plays, there is nothing to wait for.
+        tap (r, 0, L::record, bar);
+        check (picture (r, 0).wait == 0 && r.l().countsDown() == 0 && r.l().show (0).state == State::dubbing, "a layer on a loop that plays begins at once");
+    }
+
     // Recordings that begin while the user interface is busy.
     {
         LoopRig r (48000, "looper1");

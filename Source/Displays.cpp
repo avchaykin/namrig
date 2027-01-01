@@ -302,6 +302,8 @@ void LoopDisplay::update (const LooperProcessor& p)
             const auto end = (n.bar + n.stop + n.beat / 2) / n.beat;
             text = "end " + String (end / 4 + 1) + "." + String (end % 4 + 1);
         }
+        if (n.wait > 0)
+            text = "in " + String ((n.wait + n.beat - 1) / n.beat);
         const auto& old = t.now;
         const bool same = old.slot == n.slot && old.version == n.version && old.length == n.length && old.box == n.box && old.offset == n.offset
                            && old.filled == n.filled && (int) t.bars.size() == count;

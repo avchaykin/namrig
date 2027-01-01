@@ -98,12 +98,14 @@ public:
         /** Channels are compared by stripes of four kinds, each as long as a bar: what has the same kind sounds
             at the same time. The time line begins `phase` into the first kind. 0: nothing to compare with. */
         juce::int64 stripe, phase;
+        juce::int64 wait;                               // until the recording begins, while bars are counted; otherwise 0
         int beats, version;
     };
     std::vector<Picture> tracksOf (int channel) const;  // from top to bottom
     /** The loudest sample between two places of the time line; -1 if nothing was recorded there yet. */
     float peakOf (const Picture&, juce::int64 from, juce::int64 to) const;
     int beatNow() const { return shownBeat; }           // of the bar, 0 to 3; -1: it begins with the next recording
+    int countsDown() const { return shownCount; }       // beats until the recording begins; 0: nothing is counted
     double tempo() const;                               // of the loops, which may not be that of the rig any more
 
     bool clicks() const { return clicking->on(); }
@@ -141,7 +143,9 @@ private:
     struct Track;
     void perform (int action, juce::int64 now);
     void pressRecord (int channel, juce::int64 now);
-    void pressPlay (int channel, juce::int64 now);
+    void pressPlay (int channel, juce::int64 now, juce::int64 from);
+    juce::int64 afterCount (int channel, juce::int64 now) const;
+    bool counts (juce::int64 time) const;
     void playAll (juce::int64 now);
     void moveStart (Track&, juce::int64 shift, juce::int64 now);
     void halt (int channel, juce::int64 now);
@@ -150,12 +154,13 @@ private:
     End endOf (const Track&, juce::int64 heard) const;
     juce::int64 stopOf (const Track&, juce::int64 heard) const;
     juce::int64 unitOf (const Track&) const;
-    void begin (Track&, int channel, juce::int64 from);
-    void dub (Track&, juce::int64 from, juce::int64 ramp);
+    void begin (Track&, int channel, juce::int64 from, bool counted = false);
+    void dub (Track&, juce::int64 from, juce::int64 ramp, bool counted = false);
     void write (Track&, juce::int64 now, int budget);
     void arrive (Track&, juce::int64 now);
     Track* claim();
     Track* lowest (int channel) const;
+    juce::int64 shortestLoop (int channel) const;
     bool sounds (int channel) const;
     bool othersSound (int channel) const;
     bool isLive (int channel, int inputs) const;
@@ -194,10 +199,11 @@ private:
     std::array<float, kMaxBlock> gains {};
     SmoothGain clickLevel;
     std::array<Param*, maxChannels> modes {};
-    Param *snap = nullptr, *live = nullptr, *click = nullptr, *clicking = nullptr, *clickStarts = nullptr;
+    Param *snap = nullptr, *live = nullptr, *click = nullptr, *clicking = nullptr, *clickStarts = nullptr, *start = nullptr;
     juce::int64 clickStart = -1;        // of the first click, which can be a little late
+    juce::int64 countTo = 0;            // when the recording begins that is, or was, counted in
     float clickGate = 0;
-    std::atomic<int> shownBeat { 0 };
+    std::atomic<int> shownBeat { 0 }, shownCount { 0 };
     enum class Problem { none, tooLong, tooMany, notReady };
     std::atomic<Problem> problem { Problem::none };
     juce::String error;

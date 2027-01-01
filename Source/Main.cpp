@@ -195,6 +195,11 @@ private:
                 m.getCanvas().select (nodes[1]);
                 m.getCanvas().addItem ("block:" + kind);
             }
+        if (args.contains ("--volume"))
+        {
+            m.getCanvas().addItem ("block:volume");
+            m.getCanvas().toggleCollapsed (m.getCanvas().getSelectedNode());
+        }
         if (args.contains ("--column"))
             for (auto id : m.getEngine().getNodes())
                 if (m.getEngine().get (id)->kind == "board")
@@ -341,11 +346,16 @@ private:
                         }
                     m.getEngine().process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
                 }
-                juce::Timer::callAfterDelay (120, [&m, image]
+                juce::Timer::callAfterDelay (120, [&m, image, args]
                 {
                     m.getCanvas().refreshNodes();
                     image.deleteFile();
                     juce::FileOutputStream stream (image);
+                    if (args.contains ("--point"))
+                        for (auto id : m.getEngine().getNodes())
+                            for (auto* c : findView (m, id)->getChildren())
+                                if (c->getTitle() == args[args.indexOf ("--point") + 1])
+                                    m.getHelp().point (c, { 400, 100 });
                     juce::PNGImageFormat().writeImageToStream (m.createComponentSnapshot (m.getLocalBounds(), true, 2.0f), stream);
                     quit();
                 });
@@ -1182,6 +1192,32 @@ private:
         const auto place = [&] { for (auto id : e.getNodes()) if (e.get (id)->kind == "switchout") return e.getPosition (id); return juce::Point<int>(); };
         const auto tall = place();
         check (m.loadRig (*rig.createXml(), true, {}) && place() == tall, "one that has its place already stays there");
+
+        // Loopers have a row more than they had.
+        for (const char* kind : { "looper1", "looper2", "looper" })
+        {
+            m.newRig (0);
+            canvas.select (e.getNodes()[1]);
+            canvas.addItem ("block:" + juce::String (kind));
+            canvas.arrange();
+            const auto looper = canvas.getSelectedNode();
+            const auto at = e.getPosition (looper);
+            const auto before = at + juce::Point<int> (0, NodeView::startHeight / 2 / e.get (looper)->numInPorts);
+            e.setPosition (looper, before);
+            e.add ("gate", before + juce::Point<int> (0, findView (m, looper)->getHeight() - NodeView::startHeight + 12));
+            rig = e.save();
+            rig.setProperty ("version", 5, nullptr);
+            const bool ok = m.loadRig (*rig.createXml(), true, {});
+            bool overlap = false;
+            for (auto id : e.getNodes())
+                if (LooperProcessor::isKind (e.get (id)->kind))
+                {
+                    check (ok && e.getPosition (id) == at, juce::String (kind) + " of an older rig: the cable to its first input stays straight");
+                    for (auto other : e.getNodes())
+                        overlap = overlap || (other != id && findView (m, other)->getBounds().intersects (findView (m, id)->getBounds().reduced (NodeView::overhang, 0)));
+                }
+            check (! overlap, "and what was below it makes room");
+        }
         return failures;
     }
 
@@ -1545,6 +1581,33 @@ private:
             buttonOf (v, "Bypass")->onClick();
             check (mute.getToggleState() && mute.isEnabled(), "volume: and on again, it is");
             mute.onClick();
+            canvas.toggleCollapsed (id);
+            canvas.refreshNodes();
+            juce::Component* slider = nullptr;
+            for (auto* c : v.getChildren())
+                if (dynamic_cast<ParamSlider*> (c) != nullptr)
+                    slider = c;
+            auto& level = *slider;
+            check (mute.isVisible() && ! level.isVisible() && v.getHeight() < 40 && v.getLocalBounds().contains (mute.getBounds()), "volume: small, it still has its button");
+            for (const bool muted : { true, false })
+            {
+                mute.onClick();
+                check (e.get (id)->param ("mute")->on() == muted && mute.getButtonText() == (muted ? "muted" : "mute") && mute.isVisible(), muted ? "volume: and can be muted" : "volume: and heard again");
+                for (const bool chosen : { true, false })
+                {
+                    canvas.select (chosen ? id : NodeID());
+                    const auto image = v.createComponentSnapshot (mute.getBounds().expanded (3, 0), true, 1.0f);
+                    float least = 1, most = 0;
+                    for (int x = 0; x < image.getWidth(); ++x)
+                    {
+                        least = juce::jmin (least, image.getPixelAt (x, image.getHeight() / 2).getBrightness());
+                        most = juce::jmax (most, image.getPixelAt (x, image.getHeight() / 2).getBrightness());
+                    }
+                    check (most - least > 0.4f, "volume: the small button can be seen");
+                }
+            }
+            canvas.toggleCollapsed (id);
+            check (mute.isVisible() && level.isVisible(), "volume: and large again");
 
             // Copied with the keyboard.
             const auto key = [&] (char c) { return m.keyPressed (juce::KeyPress (c, juce::ModifierKeys::commandModifier, 0)); };
@@ -1781,6 +1844,29 @@ private:
             const auto last = l.tracksOf (1)[1].slot;
             l.removeTrack (last);
             run (4800);
+
+            {
+                // Bars that are counted before the recording.
+                l.press (L::stopAll);
+                run (4800);
+                auto& starts = *boxIn (v, "Recording starts");
+                starts.setSelectedItemIndex (1, juce::sendNotificationSync);
+                auto& other = *buttonOf (v, "Record loop", 1);
+                l.press (L::actionOf (1, L::clear));
+                run (4800);
+                other.onClick();
+                run (480);
+                check (displays[1]->text() == "in 4" && l.countsDown() == 4 && other.getTooltip().startsWith ("Cancels"), "counts: " + displays[1]->text());
+                run (48000);
+                check (displays[1]->text() == "in 2", "and goes on: " + displays[1]->text());
+                run (48000);
+                check (displays[1]->text() == "bar 1.1" && l.countsDown() == 0 && other.getTooltip().startsWith ("Ends"), "then it records: " + displays[1]->text());
+                l.press (L::actionOf (1, L::clear));
+                run (4800);
+                starts.setSelectedItemIndex (0, juce::sendNotificationSync);
+                l.press (L::stopAll);
+                run (4800);
+            }
 
             auto& clicking = *buttonOf (v, "Click on or off");
             check (clicking.getButtonText() == "click off" && ! clicking.getToggleState(), "the click is off");

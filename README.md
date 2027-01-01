@@ -148,6 +148,9 @@ amplifier, before the output.
 - **Stay on the beat:** set `snap` to beats or bars. Recordings then begin and end at the nearest beat. If you press
   too late, what was played after the beat is cut off; if you press too early, the recording goes on until the beat.
   A recording is at least one beat or bar long.
+- **Take your time before it starts:** with `start`, some bars are counted before the recording: 1, 2 or 4, as clicks, and the
+  looper shows how many beats are left. Then play on the next beat. Press `rec` again to cancel. This is for a channel that
+  is silent. If its loops are stopped, they start together with the recording. Loops are then always whole beats long.
 - **Play to a click:** set the tempo at the top, and turn on the click with the button next to `snap`. Below it you choose
   when it starts, and how loud it is.
   With a click, loops are always whole beats long, even if `snap` is off.
@@ -189,6 +192,7 @@ Put one before and one behind an amplifier to see what it adds.
 ![One amplifier, a node, and two volume blocks, one of them muted](docs/images/node.png)
 
 - **Volume** (in `blocks`) makes the signal louder or softer. Its button `mute` cuts it off. It also works as a pedal on a pedalboard.
+  Made small with a double-click on its title, it keeps this button.
 - **Node** is a small circle that copies its input to any number of cables. Drag from its right side to each destination.
   Drag its middle to move it, and press delete to remove it.
 
