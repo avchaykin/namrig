@@ -3613,8 +3613,15 @@ static void testMidi()
     auto& stream = MidiInputProcessor::stream;
     const auto keyboard = stream.numberOf ("Keyboard"), pads = stream.numberOf ("Pads");
     check (keyboard != pads && stream.numberOf ("Keyboard") == keyboard, "each device has a number");
-    check (MidiInputs::labelFor ("Keys", {}) == "Keys" && MidiInputs::labelFor ("Keys", { "Keys" }) == "Keys (2)" && MidiInputs::labelFor ("Keys", { "Keys", "Keys (2)" }) == "Keys (3)"
-             && MidiInputs::labelFor ("Keys", { "Keys (2)" }) == "Keys", "two of the same model have different names");
+    {
+        MidiInputs::Labels labels;
+        check (labels.labelFor ("Keys", "a", {}) == "Keys" && labels.labelFor ("Keys", "b", { "Keys" }) == "Keys (2)" && labels.labelFor ("Keys", "c", { "Keys", "Keys (2)" }) == "Keys (3)",
+               "two of the same model have different names");
+        labels.remember ("Keys", "a", "Keys");
+        labels.remember ("Keys", "b", "Keys (2)");
+        check (labels.labelFor ("Keys", "b", {}) == "Keys (2)" && labels.labelFor ("Keys", "a", { "Keys (2)" }) == "Keys", "and keep them, whichever comes back first");
+        check (labels.labelFor ("Keys", "moved", {}) == "Keys" && labels.labelFor ("Keys", "b", { "Keys (2)" }) == "Keys", "a name that is in use is not given again");
+    }
     const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
     const auto send = [&] (int device, Message m, double ago = 0) { m.setTimeStamp ((now() - ago) / 1000); stream.add (device, m); };
     const auto on = [] (int note, int channel = 1) { return Message::noteOn (channel, note, (juce::uint8) 100); };

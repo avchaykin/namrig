@@ -152,7 +152,7 @@ amplifier, before the output.
   too late, what was played after the beat is cut off; if you press too early, the recording goes on until the beat.
   A recording is at least one beat or bar long.
 - **Take your time before it starts:** with `start`, some bars are counted before the recording: 1, 2 or 4, as clicks, and the
-  looper shows how many beats are left. Then play on the next beat. Press `rec` again to cancel. This is for a channel that
+  looper shows how many beats are left. Then play on the next beat. Press the same button again to cancel (it says `end` during the count). This is for a channel that
   is silent. If its loops are stopped, they start together with the recording. Loops are then always whole beats long.
 - **Play to a click:** set the tempo at the top, and turn on the click with the button next to `snap`. Below it you choose
   when it starts, and how loud it is.
@@ -187,7 +187,7 @@ MIDI devices work, and the rig remembers them. This is independent of MIDI input
 
 Everything that works for the sound of a guitar works behind an instrument, too: captures, effects, mixers, the looper and the recorder.
 
-- **MIDI has its own cables:** double lines between square ports. Sound runs between round ones. Each message is a pulse on the cable.
+- **MIDI has its own cables:** double lines between square ports. Sound runs between round ones. Each message is a pulse on the cable, except the release of a key and the clock.
 - **Choose what you hear:** a MIDI input listens to all devices, or to the one you choose, on all channels or on one.
   For a second keyboard, add another MIDI input.
 - **Layers:** connect one MIDI input to several instruments. Several inputs can also play the same instrument.

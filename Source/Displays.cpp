@@ -175,6 +175,8 @@ void SpectrumDisplay::drawRidges (juce::Graphics& g, Rectangle<int> area) const
     const juce::Graphics::ScopedSaveState saved (g);
     g.reduceClipRegion (area);
     const auto back = palette > 0 ? colours[0] : theme::paper();
+    const bool rainbow = palette == 5;      // it is brightest in the middle
+    const auto peak = colours[rainbow ? 146 : 255], foot = colours[rainbow ? 80 : 165];
     g.setColour (back);
     g.fillRect (area);
 
@@ -215,7 +217,7 @@ void SpectrumDisplay::drawRidges (juce::Graphics& g, Rectangle<int> area) const
         g.setColour (back);
         g.fillPath (hill);
         if (palette > 0)
-            g.setGradientFill ({ colours[255], 0, base - summit * 0.8f, colours[165], 0, base, false });
+            g.setGradientFill ({ peak, 0, base - summit * 0.8f, foot, 0, base, false });
         else
             g.setColour (theme::signal());
         g.strokePath (line, juce::PathStrokeType (theme::cable() * 0.8f));

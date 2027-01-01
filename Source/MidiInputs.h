@@ -5,6 +5,8 @@
 
 #include <juce_audio_devices/juce_audio_devices.h>
 
+#include <map>
+
 /** Every connected MIDI device, while a block wants to hear them. */
 class MidiInputs final
 {
@@ -36,13 +38,14 @@ public:
                 continue;
             auto port = std::make_unique<Port>();
             port->info = d;
-            port->label = labelFor (d.name, names());
+            port->label = labels.labelFor (d.name, d.identifier, names());
             port->number = MidiInputProcessor::stream.numberOf (port->label);
             port->input = juce::MidiInput::openDevice (d.identifier, port.get());
             if (port->input != nullptr)
             {
                 port->input->addDisconnectionListener (*port);
                 port->input->start();
+                labels.remember (d.name, d.identifier, port->label);
                 open.push_back (std::move (port));
             }
         }
@@ -57,14 +60,24 @@ public:
         return result;
     }
 
-    /** Two keyboards of the same model have the same name. */
-    static juce::String labelFor (const juce::String& name, const juce::StringArray& taken)
+    /** Two keyboards of the same model have the same name. Each keeps its label when it comes back. */
+    class Labels
     {
-        auto label = name;
-        for (int i = 2; taken.contains (label); ++i)
-            label = name + " (" + juce::String (i) + ")";
-        return label;
-    }
+    public:
+        juce::String labelFor (const juce::String& name, const juce::String& identifier, const juce::StringArray& taken) const
+        {
+            if (const auto old = known.find ({ name, identifier }); old != known.end() && ! taken.contains (old->second))
+                return old->second;
+            auto label = name;
+            for (int i = 2; taken.contains (label); ++i)
+                label = name + " (" + juce::String (i) + ")";
+            return label;
+        }
+        void remember (const juce::String& name, const juce::String& identifier, const juce::String& label) { known[{ name, identifier }] = label; }
+
+    private:
+        std::map<std::pair<juce::String, juce::String>, juce::String> known;
+    };
 
 private:
     struct Port final : juce::MidiInputCallback, juce::ump::DisconnectionListener
@@ -83,6 +96,7 @@ private:
         std::unique_ptr<juce::MidiInput> input;     // the last one here: it goes first, and calls no more
     };
 
+    Labels labels;
     juce::Array<juce::MidiDeviceInfo> known;
     std::vector<std::unique_ptr<Port>> open;
 };
