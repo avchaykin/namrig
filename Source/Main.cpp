@@ -834,10 +834,10 @@ private:
                 shape.push_back (canvas.waveAt (in, x).high);
                 thinnest = juce::jmin (thinnest, shape.back());
             }
-            canvas.frame (time + 1 / 60.0);        // half a tick later: 1.6 pixels further
+            canvas.showAt (time + 1 / 60.0);        // half a tick later: 1.6 pixels further
             for (size_t k = 0; k < shape.size(); ++k, ++looked)
                 changed += std::abs (canvas.waveAt (in, 1.9f + (float) k).high - shape[k]) > 0.001f ? 1 : 0;
-            canvas.frame (time);
+            canvas.showAt (time);
         }
         check (thinnest > 1.9f, "no gaps: at least " + juce::String (thinnest) + " pixels");
         check (changed < looked / 100, "it keeps its shape while it moves: " + juce::String (changed) + " of " + juce::String (looked) + " places differ");
@@ -851,7 +851,7 @@ private:
             const auto now = canvas.circlesAlong (in, 300);
             for (size_t k = 1; k < now.size(); ++k)
                 uneven = juce::jmax (uneven, std::abs (now[k].distance - now[k - 1].distance - 24));
-            canvas.frame (time + 1 / 60.0);
+            canvas.showAt (time + 1 / 60.0);
             const auto later = canvas.circlesAlong (in, 310);
             for (auto& one : now)
             {
@@ -862,7 +862,7 @@ private:
                 largest = juce::jmax (largest, one.radius);
                 smallest = juce::jmin (smallest, one.radius);
             }
-            canvas.frame (time);
+            canvas.showAt (time);
         }
         check (uneven < 0.05f && lost == 0 && canvas.circlesAlong (in, 300).size() >= 12, "circles are evenly spaced and none gets lost: " + juce::String (uneven, 4) + ", " + juce::String (lost));
         check (resized < 0.02f && largest <= 5 && largest > smallest * 1.4f, "they keep their size, louder is larger: " + juce::String (resized, 4) + ", " + juce::String (smallest) + " to " + juce::String (largest));

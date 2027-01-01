@@ -199,7 +199,7 @@ void Canvas::frame (double seconds)
     // 60 pictures per second, or 30 if drawing them takes long.
     if (std::abs (seconds - waveTime) < (paintTime > 0.004 ? 0.031 : 0.0155))
         return;
-    waveTime = seconds;
+    showAt (seconds);
     if (! isMoving() || ! isShowing())
         return;
 

@@ -21,6 +21,8 @@ public:
     void nodeRemoved (NodeID);                  // before it is deleted
     void tick (double seconds);                 // meters, about 30 times a second
     void frame (double seconds);                // moves the waves, as often as the screen is drawn
+    /** What moves along the cables is where it is at this time, however often pictures are drawn. */
+    void showAt (double seconds) { waveTime = seconds; }
     static double now() { return juce::Time::getMillisecondCounterHiRes() / 1000; }
     void refreshNodes();
     /** A block became taller by itself: what it covers now moves down at the next tick. */
