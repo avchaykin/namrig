@@ -8,7 +8,7 @@ using juce::String;
 
 namespace theme
 {
-    bool light = false;
+    bool light = false, bold = false;
 
     static juce::Typeface::Ptr face (bool bold)
     {
@@ -52,7 +52,16 @@ namespace theme
 
     void frame (Graphics& g, Rectangle<int> r, bool strong)
     {
-        g.drawRoundedRectangle (r.toFloat().reduced (strong ? 1.0f : 0.5f), radius, strong ? 2.0f : 1.0f);
+        const auto line = (float) (rule() + (strong ? 1 : 0));
+        g.drawRoundedRectangle (r.toFloat().reduced (line / 2), radius, line);
+    }
+
+    void icon (Graphics& g, const String& s, Rectangle<float> area)
+    {
+        const auto size = iconSize();
+        juce::GlyphArrangement glyphs;
+        glyphs.addLineOfText (font (size, bold), s, area.getCentreX() - cell (size) / 2, area.getCentreY() + size * 0.355f);
+        glyphs.draw (g);
     }
 }
 
@@ -112,13 +121,26 @@ void ThemeLook::drawButtonText (Graphics& g, juce::TextButton& b, bool, bool dow
     const bool on = (b.getToggleState() != down) != (bool) b.getProperties()["inverted"];
     g.setColour (! b.isEnabled() ? faint() : on ? paper() : ink());
     const auto s = b.getButtonText();
-    text (g, s, ((float) b.getWidth() - cell() * (float) s.length()) / 2, b.getLocalBounds());
+    if (b.getProperties()["big"])
+    {
+        constexpr float size = 16;
+        text (g, s, ((float) b.getWidth() - cell (size) * (float) s.length()) / 2, b.getLocalBounds(), size, true);
+        return;
+    }
+    if (s.length() == 1)
+        return icon (g, s, b.getLocalBounds().toFloat());
+    const auto x = ((float) b.getWidth() - cell() * (float) s.length()) / 2;
+    const bool menu = s.endsWith (utf (" ↓"));
+    text (g, menu ? s.dropLastCharacters (1) : s, x, b.getLocalBounds());
+    if (menu)
+        icon (g, utf ("↓"), { x + cell() * (float) (s.length() - 1), 0, cell(), (float) b.getHeight() });
 }
 
 void ThemeLook::drawToggleButton (Graphics& g, juce::ToggleButton& b, bool over, bool)
 {
     g.setColour (over || b.getToggleState() || b.hasKeyboardFocus (false) ? ink() : dim());
-    text (g, (b.getToggleState() ? "[x] " : "[ ] ") + b.getButtonText(), 0, b.getLocalBounds());
+    text (g, b.getToggleState() ? "[x]" : "[ ]", 0, b.getLocalBounds(), fontSize, bold);
+    text (g, b.getButtonText(), cell() * 4, b.getLocalBounds());
 }
 
 void ThemeLook::drawComboBox (Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box)
@@ -127,7 +149,7 @@ void ThemeLook::drawComboBox (Graphics& g, int w, int h, bool, int, int, int, in
     g.setColour (box.isMouseOver (true) || box.hasKeyboardFocus (true) ? ink() : faint());
     frame (g, r);
     g.setColour (box.isEnabled() ? ink() : faint());
-    textRight (g, utf ("↓"), (float) w - 6, r);
+    icon (g, utf ("↓"), { (float) w - 6 - cell(), 0, cell(), (float) h });
 }
 
 void ThemeLook::positionComboBoxText (juce::ComboBox& box, juce::Label& label)
@@ -142,7 +164,7 @@ void ThemeLook::drawMenuBarBackground (Graphics& g, int w, int h, bool, juce::Me
 {
     g.fillAll (paper());
     g.setColour (faint());
-    g.fillRect (0, h - 1, w, 1);
+    g.fillRect (0, h - rule(), w, rule());
 }
 
 void ThemeLook::drawMenuBarItem (Graphics& g, int w, int h, int, const String& name, bool over, bool open, bool, juce::MenuBarComponent&)
@@ -157,7 +179,7 @@ void ThemeLook::drawPopupMenuBackground (Graphics& g, int w, int h)
 {
     g.fillAll (paper());
     g.setColour (ink());
-    g.drawRect (0, 0, w, h);
+    g.drawRect (0, 0, w, h, rule());
 }
 
 void ThemeLook::drawPopupMenuItem (Graphics& g, const Rectangle<int>& area, bool separator, bool active, bool highlighted,
@@ -167,7 +189,7 @@ void ThemeLook::drawPopupMenuItem (Graphics& g, const Rectangle<int>& area, bool
     if (separator)
     {
         g.setColour (faint());
-        g.fillRect (area.getX() + 6, area.getCentreY(), area.getWidth() - 12, 1);
+        g.fillRect (area.getX() + 6, area.getCentreY(), area.getWidth() - 12, rule());
         return;
     }
 
@@ -181,7 +203,7 @@ void ThemeLook::drawPopupMenuItem (Graphics& g, const Rectangle<int>& area, bool
     g.setColour (inverted ? paper() : active ? ink() : faint());
     text (g, (ticked ? "* " : "  ") + s, (float) area.getX() + 6, area);
     if (subMenu)
-        textRight (g, utf ("→"), (float) area.getRight() - 8, area);
+        icon (g, utf ("→"), { (float) area.getRight() - 8 - cell(), (float) area.getY(), cell(), (float) area.getHeight() });
     else if (shortcut.isNotEmpty())
         textRight (g, shortcut, (float) area.getRight() - 8, area);
 }
@@ -220,7 +242,7 @@ void ThemeLook::drawTooltip (Graphics& g, const String& s, int w, int h)
 {
     g.fillAll (paper());
     g.setColour (ink());
-    g.drawRect (0, 0, w, h);
+    g.drawRect (0, 0, w, h, rule());
     const auto lines = juce::StringArray::fromLines (s);
     for (int i = 0; i < lines.size(); ++i)
         text (g, lines[i], 8, { 0, 5 + i * 16, w, 16 });
@@ -309,9 +331,11 @@ void ParamSlider::paint (Graphics& g)
     g.setColour (active ? ink() : dim());
     text (g, param.name, 0, row);
     g.setColour (ink());
-    text (g, repeat ("━", at) + utf ("●"), (float) t.getX(), row);
+    text (g, repeat ("━", at), (float) t.getX(), row, fontSize, bold);
+    const auto knob = (float) t.getX() + cell() * (float) at;
+    icon (g, utf ("●"), { knob, (float) row.getY(), cell(), (float) row.getHeight() });
     g.setColour (active ? dim() : faint());
-    text (g, repeat ("─", cells - at - 1), (float) t.getX() + cell() * (float) (at + 1), row);
+    text (g, repeat ("─", cells - at - 1), knob + cell(), row, fontSize, bold);
     g.setColour (ink());
     textRight (g, param.text(), (float) getWidth(), row);
 }

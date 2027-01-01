@@ -76,7 +76,8 @@ A **Pedalboard** (in `blocks`) holds any number of effects: captures, cabinets, 
 | Add an effect before, between or after others | Press `+` at that place, or drop it there from the left column |
 | Change an effect | `…` in its title |
 | Move it | `←` `→` in its title, or drag the title |
-| Switch one off, or all | `●` in its title, or in the title of the board |
+| Switch one on or off | The large `ON` / `OFF` switch below it (to its right in a column) |
+| Switch all of them off | `●` in the title of the board |
 | Remove it | `×` in its title |
 | Use a column instead of a row | The arrow in the title of the board |
 
@@ -100,8 +101,11 @@ A switch keeps its keys when others are removed.
 - **Make a block small:** double-click its title. Only its name and ports remain.
 - **Move around:** scroll to zoom, drag the background to move. The canvas has no edges.
 - **Tidy up:** `cmd L` arranges the blocks, `cmd 0` shows everything.
+- **On a standard (not Retina) display:** `settings` > `lines` > `bold` draws thicker lines and larger icons.
 - **Change the look:** `cmd B` for straight or bent cables, `cmd I` for black on white. Sound can travel along the cables
   as [waves or circles](#cables).
+
+![A pedalboard with bold lines and large icons](docs/images/bold.png)
 
 ## Get low latency
 

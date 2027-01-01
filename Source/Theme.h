@@ -9,13 +9,17 @@ namespace theme
 {
     extern bool light;      // black on white instead of white on black
 
+    extern bool bold;       // thicker lines and larger icons, for displays with large pixels
+
     inline juce::Colour paper() { return light ? juce::Colours::white : juce::Colours::black; }
     inline juce::Colour ink()   { return light ? juce::Colours::black : juce::Colours::white; }
-    inline juce::Colour dim()   { return ink().withAlpha (0.62f); }     // secondary text
-    inline juce::Colour faint() { return ink().withAlpha (0.28f); }     // rules, grid, empty cells
+    inline juce::Colour dim()   { return ink().withAlpha (bold ? 0.78f : 0.62f); }     // secondary text
+    inline juce::Colour faint() { return ink().withAlpha (bold ? 0.45f : 0.28f); }     // rules, grid, empty cells
 
     constexpr float radius = 4.0f;
     constexpr float fontSize = 12.0f;
+    inline int rule() { return bold ? 2 : 1; }                  // thickness of lines
+    inline float iconSize() { return bold ? 17.0f : fontSize; } // of arrows, crosses and dots
 
     juce::Font font (float size = fontSize, bool bold = false);
     float cell (float size = fontSize);     // width of one character
@@ -25,6 +29,7 @@ namespace theme
     void textRight (juce::Graphics&, const juce::String&, float right, juce::Rectangle<int> row, float size = fontSize);
     juce::String repeat (const char* glyph, int count);
     juce::String shorten (const juce::String&, int maxCharacters);
+    void icon (juce::Graphics&, const juce::String&, juce::Rectangle<float>);       // one character, centred
     void frame (juce::Graphics&, juce::Rectangle<int>, bool strong = false);
 
     juce::String utf (const char*);

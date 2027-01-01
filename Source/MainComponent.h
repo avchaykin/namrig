@@ -6,7 +6,7 @@
 /** How things look, as chosen by the user. */
 struct ViewOptions
 {
-    bool light = false, bentCables = false;
+    bool light = false, bold = false, bentCables = false;
     Canvas::Signal signal = Canvas::Signal::waves;
 };
 
@@ -39,7 +39,7 @@ private:
 
     AudioHost& host;
     Box box;
-    mutable juce::ComboBox driver, input, output, rate, buffer, colours, cables, signal;
+    mutable juce::ComboBox driver, input, output, rate, buffer, colours, lines, cables, signal;
     juce::TextButton done { "done" }, controlPanel { "driver settings" };
 };
 
@@ -55,9 +55,11 @@ public:
 
     void startAudio();
     void openRig (const juce::File&);
+    bool loadRig (const juce::XmlElement&, bool withPlugins, const juce::String& document);
     void newRig (int layout);       // 0 linear, 1 parallel, 2 left/right
     void saveSession();
     void setLight (bool);
+    void setBold (bool);
     void setBentCables (bool);
     void setSignalStyle (Canvas::Signal);
     Engine& getEngine() { return engine; }
@@ -79,7 +81,7 @@ public:
 private:
     struct EditorWindow;
     enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, remove, arrange, showAll,
-                   invert, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstRecent = 100 };
+                   invert, bolder, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstRecent = 100 };
 
     void timerCallback() override;
     void run (int command);
@@ -91,8 +93,9 @@ private:
     bool writeRig (const juce::File&);
     void edited();
     void updateBar();
-    ViewOptions viewOptions() const { return { theme::light, canvas.hasBentCables(), canvas.getSignalStyle() }; }
+    ViewOptions viewOptions() const { return { theme::light, theme::bold, canvas.hasBentCables(), canvas.getSignalStyle() }; }
     void refreshPanel();
+    void themeChanged();
     void activate (const juce::String& item);
     void showRigMenu();
     juce::Array<juce::File> rigFiles() const;

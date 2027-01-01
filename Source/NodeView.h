@@ -26,6 +26,7 @@ public:
 
     //=== For pedalboards ======================================================
     static constexpr int plusSize = 24, boardMargin = 6;     // the space for a "+" along the row
+    static constexpr int footWidth = 64, footHeight = 36, footGap = 6;      // the large switch of each pedal
     void layoutPedals (const std::vector<NodeView*>&);
     void forgetPedal (NodeView* v) { std::erase (pedals, v); }      // it is about to be deleted
     /** Where something dropped here (relative to this view) goes in the row or column. */
@@ -75,6 +76,8 @@ private:
     void step (int direction);
     void loadFile (const juce::File&);
     void paintCollapsed (juce::Graphics&);
+    void togglePower();
+    void refreshFeet();
     juce::String portLabel (bool input, int port) const;
     int portY (bool input, int port) const;
     juce::String neighbourAt (bool input, int port) const;
@@ -89,6 +92,7 @@ private:
 
     juce::TextButton close, power, change, moveLeft, moveRight, direction;
     juce::OwnedArray<juce::TextButton> plus;                     // between the pedals of a board
+    juce::OwnedArray<juce::TextButton> feet;                     // under the pedals, or to their right in a column
     std::vector<NodeView*> pedals;
     juce::TextButton *fileButton = nullptr, *openButton = nullptr;
     juce::ComboBox *device = nullptr, *left = nullptr, *right = nullptr, *size = nullptr;

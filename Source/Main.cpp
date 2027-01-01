@@ -49,6 +49,13 @@ public:
             return;
         }
 
+        // For development: a real window that plays by itself, to photograph what reaches the screen.
+        if (args.contains ("--live"))
+        {
+            live (data, args);
+            return;
+        }
+
         // For development: the cables at successive moments, below each other.
         if (const auto image = valueOf ("--film"); juce::File::isAbsolutePath (image))
         {
@@ -165,6 +172,8 @@ private:
                 m.getEngine().setCollapsed (id, isSmall = ! isSmall);
             m.getCanvas().sync();
         }
+        if (args.contains ("--bold"))
+            m.setBold (true);
         if (args.contains ("--dashes"))
             m.setSignalStyle (Canvas::Signal::dashes);
         if (args.contains ("--circles"))
@@ -236,6 +245,66 @@ private:
                 });
             });
         });
+    }
+
+    struct LiveWindow final : juce::DocumentWindow, juce::Timer
+    {
+        LiveWindow (MainComponent& c, int number) : DocumentWindow ("NamRig live " + juce::String (number), juce::Colours::black, allButtons), m (c)
+        {
+            setUsingNativeTitleBar (true);
+            setContentNonOwned (&m, true);
+            setTopLeftPosition (60, 60);
+            setVisible (true);
+            startTimerHz (60);
+        }
+        void timerCallback() override
+        {
+            const auto now = Canvas::now();
+            juce::AudioBuffer<float> in (2, 800), out (2, 800);
+            for (int i = 0; i < 800; ++i, ++sample)
+            {
+                const auto t = (sample % 26000) / 48000.0;
+                const auto v = (float) (0.3 * std::exp (-t * 6) * std::sin (sample * 0.0144));
+                in.setSample (0, i, v);
+                in.setSample (1, i, v);
+            }
+            m.getEngine().process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 800);
+            if (now - last > 1 / 31.0)
+            {
+                last = now;
+                m.getCanvas().tick (now);
+            }
+        }
+        MainComponent& m;
+        double last = 0;
+        int sample = 0;
+    };
+    std::unique_ptr<LiveWindow> liveWindow;
+
+    void live (const juce::File& data, const juce::StringArray& args)
+    {
+        offscreen = std::make_unique<MainComponent> (data);
+        auto& m = *offscreen;
+        m.setSize (1300, 760);
+        m.newRig (args.contains ("--parallel") ? 1 : 0);
+        if (args.contains ("--board"))
+            boardRig (m);
+        if (args.contains ("--many"))
+            for (int i = 0; i < 24; ++i)
+            {
+                const auto next = m.getEngine().add ("gate", {});
+                m.getEngine().connect ({ m.getEngine().getNodes()[(size_t) (i == 0 ? 0 : m.getEngine().getNodes().size() - 2)], 0, next, 0 });
+            }
+        m.setBentCables (args.contains ("--bent"));
+        m.setSignalStyle (args.contains ("--circles") ? Canvas::Signal::circles : Canvas::Signal::waves);
+        m.getEngine().prepare (48000, 800, 2, 2);
+        m.getEngine().muted = false;
+        m.getCanvas().arrange();
+        m.getCanvas().showAll();
+        if (args.contains ("--bold"))
+            m.setBold (true);
+        liveWindow = std::make_unique<LiveWindow> (m, 1);
+        juce::Timer::callAfterDelay (7500, [this] { liveWindow.reset(); quit(); });
     }
 
     void film (const juce::File& data, const juce::File& image, const juce::StringArray& args)
@@ -516,6 +585,20 @@ private:
         for (int i = 0; i < 400; ++i)
             play (0);
         check (canvas.circlesAlong (in, 600).empty(), "silence has no circles");
+        for (int i = 0; i < 400; ++i)
+            play (0);
+        const bool still = canvas.movingArea().isEmpty();
+        for (int i = 0; i < 30; ++i)
+            play (0.5f);
+        bool whole = true;
+        for (auto id : e.getNodes())
+            for (const bool input : { true, false })
+                if (input ? id != in : id != e.getNodes()[2])
+                {
+                    auto* v = findView (m, id);
+                    whole = whole && canvas.movingArea().contains (canvas.getLocalPoint (v, v->portPosition (input, 0) - v->getPosition()));
+                }
+        check (still && whole, "one area with all moving cables is drawn, and none in silence: " + canvas.movingArea().toString());
 
         // Painting many moving cables must stay cheap.
         for (int i = 0; i < 100; ++i)
@@ -568,8 +651,8 @@ private:
             }
             return nullptr;
         };
-        auto *signal = find (m, "Signal on cables"), *shape = find (m, "Cable shape"), *colours = find (m, "Colours");
-        const bool complete = signal != nullptr && shape != nullptr && colours != nullptr && find (m, "Input device") != nullptr && find (m, "Output device") != nullptr;
+        auto *signal = find (m, "Signal on cables"), *shape = find (m, "Cable shape"), *colours = find (m, "Colours"), *lines = find (m, "Lines and icons");
+        const bool complete = signal != nullptr && shape != nullptr && colours != nullptr && lines != nullptr && find (m, "Input device") != nullptr && find (m, "Output device") != nullptr;
         check (complete, "the panel has input, output and view");
         if (complete)
         {
@@ -587,6 +670,14 @@ private:
             m.keyPressed (juce::KeyPress ('b', juce::ModifierKeys::commandModifier, 0));
             check (shape->getSelectedItemIndex() == 0, "shortcuts update the panel");
             colours->setSelectedItemIndex (0, juce::sendNotificationSync);
+            for (const bool bold : { true, false })
+            {
+                lines->setSelectedItemIndex (bold ? 1 : 0, juce::sendNotificationSync);
+                m.saveSession();
+                const bool applied = theme::bold == bold;
+                MainComponent next (data);
+                check (applied && theme::bold == bold, bold ? "bold lines, remembered" : "fine lines, remembered");
+            }
             auto* panel = signal->getParentComponent()->getParentComponent();
             check (panel->isKeyboardFocusContainer(), "tab stays in the panel");
             for (auto* c : signal->getParentComponent()->getChildren())
@@ -967,10 +1058,48 @@ private:
         };
         check (tight(), "the board fits its effects");
 
+        // The large switch of each pedal: below it in a row, to its right in a column.
+        const auto feet = [&]
+        {
+            std::vector<juce::TextButton*> found;
+            for (auto* c : findView (m, board)->getChildren())
+                if (c->getTitle() == "Pedal on or off" && c->isVisible())
+                    found.push_back (dynamic_cast<juce::TextButton*> (c));
+            return found;
+        };
+        for (const bool column : { false, true })
+        {
+            if (column)
+                canvas.toggleVertical (board);
+            const auto list = e.getPedals (board);
+            bool placed = feet().size() == list.size();
+            for (size_t i = 0; placed && i < list.size(); ++i)
+            {
+                const auto pedal = findView (m, list[i])->card() + findView (m, list[i])->getPosition();
+                const auto foot = feet()[i]->getBounds();
+                placed = (column ? foot.getX() == pedal.getRight() + 6 && foot.getY() == pedal.getY() && foot.getHeight() == pedal.getHeight()
+                                 : foot.getY() >= pedal.getBottom() + 6 && foot.getY() == feet()[0]->getY() && foot.getX() == pedal.getX() && foot.getWidth() == pedal.getWidth())
+                      && findView (m, board)->getComponentAt (foot.getCentre()) == feet()[i];
+            }
+            check (placed, column ? "a switch to the right of each pedal" : "a switch below each pedal");
+            feet()[1]->onClick();
+            check (e.get (list[1])->bypassed && ! e.get (list[0])->bypassed && feet()[1]->getButtonText() == "OFF" && ! feet()[1]->getToggleState() && feet()[0]->getButtonText() == "ON", "it switches its pedal off");
+            canvas.movePedal (list[1], -1);
+            check (feet()[0]->getButtonText() == "OFF" && feet()[1]->getButtonText() == "ON", "and moves along with it");
+            e.undo();
+            feet()[1]->onClick();
+            check (! e.get (list[1])->bypassed && feet()[1]->getToggleState(), "and on again");
+            e.undo();
+            check (e.get (list[1])->bypassed && ! feet()[1]->getToggleState(), "undo");
+            e.undo();
+            check (! e.get (list[1])->bypassed && feet()[1]->getToggleState(), "twice");
+        }
+        e.undo();
+
         canvas.toggleVertical (board);
         {
             const auto list = e.getPedals (board);
-            bool column = tight() && plusWorks() == 5 && findView (m, board)->card().getWidth() == NodeView::cardWidth + 12;
+            bool column = tight() && plusWorks() == 5 && findView (m, board)->card().getWidth() == NodeView::cardWidth + 12 + 70;
             for (size_t i = 1; i < list.size(); ++i)
                 column = column && findView (m, list[i])->getY() >= findView (m, list[i - 1])->getBottom();
             check (column, "in a column: " + findView (m, board)->getLocalBounds().toString());
@@ -1004,7 +1133,7 @@ private:
 
             for (auto id : list)
                 canvas.toggleCollapsed (id);
-            check (tight() && findView (m, board)->getHeight() == 26 + 6 + 24 + (int) list.size() * (26 + 24) + 6 && findView (m, board)->card().getWidth() == NodeView::collapsedWidth + 12,
+            check (tight() && findView (m, board)->getHeight() == 26 + 6 + 24 + (int) list.size() * (26 + 24) + 6 && findView (m, board)->card().getWidth() == NodeView::collapsedWidth + 12 + 70,
                    "small effects make a small board: " + findView (m, board)->getLocalBounds().toString());
             for (size_t i = 0; i < list.size(); ++i)
                 e.undo();
@@ -1053,10 +1182,64 @@ private:
         for (int i = 0; i < 3; ++i)
             e.undo();
         check (kinds() == "gate cab nam" && plusWorks() == 4, "and can be restored");
+        // A rig from before the large switches: its boards were smaller.
+        for (const bool column : { false, true })
+        {
+            m.newRig (0);
+            const auto b = boardRig (m);
+            if (column)
+                canvas.toggleVertical (b);
+            const auto below = e.add ("gate", {});
+            auto* v = findView (m, b);
+            const auto at = e.getPosition (b);
+            e.setPosition (below, at + juce::Point<int> (0, v->getHeight() - (column ? 0 : 42) + 24));
+            e.setPosition (e.getNodes()[1], at + juce::Point<int> (v->card().getWidth() - (column ? 70 : 0) + 60, 0));
+            const auto boxes = [&]
+            {
+                std::vector<juce::Rectangle<int>> all;
+                for (auto id : e.getNodes())
+                    if (e.boardOf (id) == NodeID())
+                        all.push_back (findView (m, id)->card().withPosition (e.getPosition (id)));
+                int overlaps = 0;
+                for (size_t i = 0; i < all.size(); ++i)
+                    for (size_t j = 0; j < i; ++j)
+                        overlaps += all[i].intersects (all[j]) ? 1 : 0;
+                return overlaps;
+            };
+            auto rig = e.save();
+            const auto now = m.loadRig (*rig.createXml(), true, {}) ? boxes() : -1;
+            rig.setProperty ("version", 1, nullptr);
+            const auto old = m.loadRig (*rig.createXml(), true, {}) ? boxes() : -1;
+            check (now == 1 && old == 0, juce::String (column ? "column" : "row") + " in an old rig gets room, a new rig stays as it is: " + juce::String (now) + ", " + juce::String (old));
+            for (int i = 0; i < 2; ++i)
+                e.undo();
+        }
+        return failures + boardRemovalTest (m);
+    }
+
+    static int boardRemovalTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "board: " << what << std::endl;
+        };
+        m.newRig (0);
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        const auto board = boardRig (m);
+        const auto kinds = [&]
+        {
+            juce::String s;
+            for (auto id : e.getPedals (board))
+                s << e.get (id)->kind << ' ';
+            return s.trim();
+        };
         canvas.removeNode (board);
         check (e.getNodes().size() == 2 && e.getCables().size() == 1, "removing the board joins the cable");
         e.undo();
-        check (kinds() == "gate cab nam" && findView (m, e.getPedals (board)[1]) != nullptr, "undo brings the board back");
+        check (kinds() == "gate nam cab" && findView (m, e.getPedals (board)[1]) != nullptr, "undo brings the board back");
         return failures;
     }
 

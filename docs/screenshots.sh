@@ -18,5 +18,6 @@ shot pedalboard --size 1360x420 --board &
 shot switches  --size 1360x500 --switch --bent &
 shot compact   --size 1200x440 --switch --small --light &
 shot circles   --size 1360x500 --parallel --circles &
+shot bold      --size 1360x420 --board --bold &
 shot settings  --size 1100x600 --settings &
 wait

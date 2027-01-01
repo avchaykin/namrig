@@ -54,6 +54,7 @@ public:
     struct Circle { float distance, radius; };
     std::vector<Circle> circlesAlong (NodeID source, float length, float before = 0) const;
     bool hasSignal (NodeID source) const;
+    juce::Rectangle<int> movingArea() const;    // in this component
 
     //=== Used by NodeView =====================================================
     void edited();
@@ -119,6 +120,10 @@ private:
     void makeRoom (NodeID, int widthBefore, int widthAfter, int height = 0);
     NodeID visible (NodeID) const;
     void pushDown (NodeID);
+public:
+    /** Boards in rigs from before version 2 were smaller. */
+    void makeRoomForSwitches();
+private:
     void reshape (NodeID, const std::function<void()>& change);
     void remove (NodeID, bool joinNeighbours);
     int cardWidthOf (NodeID) const;
@@ -152,7 +157,6 @@ private:
     std::map<juce::uint32, float> waysBefore() const;
     static std::vector<juce::Point<float>> pointsAlong (const juce::Path&, float step);
     juce::Path wavePath (const juce::Path&, NodeID source, float before, float thickness) const;
-    void repaintAlong (const juce::Path& cable);
 
     NodeID selectedNode;
     std::optional<Cable> selected, hovered;

@@ -68,16 +68,18 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
 
     colours.setTitle ("Colours");
     colours.addItemList ({ "white on black", "black on white" }, 1);
+    lines.setTitle ("Lines and icons");
+    lines.addItemList ({ "fine", "bold, for standard displays" }, 1);
     cables.setTitle ("Cable shape");
     cables.addItemList ({ "straight", "bent" }, 1);
     signal.setTitle ("Signal on cables");
     signal.addItemList ({ "travelling waves", "travelling circles", "solid, dashed when silent", "not shown" }, 1);
-    for (auto* c : { &colours, &cables, &signal })
+    for (auto* c : { &colours, &lines, &cables, &signal })
     {
         c->onChange = [this]
         {
             if (onView)
-                onView ({ colours.getSelectedItemIndex() == 1, cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex() });
+                onView ({ colours.getSelectedItemIndex() == 1, lines.getSelectedItemIndex() == 1, cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex() });
         };
         box.addAndMakeVisible (c);
     }
@@ -88,6 +90,7 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
 void SettingsPanel::refresh (const ViewOptions& view)
 {
     colours.setSelectedItemIndex (view.light ? 1 : 0, juce::dontSendNotification);
+    lines.setSelectedItemIndex (view.bold ? 1 : 0, juce::dontSendNotification);
     cables.setSelectedItemIndex (view.bentCables ? 1 : 0, juce::dontSendNotification);
     signal.setSelectedItemIndex ((int) view.signal, juce::dontSendNotification);
     refreshAudio();
@@ -209,7 +212,7 @@ void SettingsPanel::paintBox (juce::Graphics& g)
         theme::text (g, title, 20, { 0, top - 30, width, 24 }, theme::fontSize, true);
         const auto x = 28 + juce::roundToInt (theme::cell() * (float) title.length());
         g.setColour (theme::faint());
-        g.fillRect (x, top - 18, width - 20 - x, 1);
+        g.fillRect (x, top - 18, width - 20 - x, theme::rule());
         g.setColour (theme::dim());
         for (auto& l : labels)
         {
@@ -224,14 +227,14 @@ void SettingsPanel::paintBox (juce::Graphics& g)
     const auto below = audioTop + rowHeight * labels.size();
     theme::text (g, theme::shorten (box.message, 58), 20, { 0, below, width, 20 });
     theme::text (g, "Channels are chosen on the Input and Output blocks.", 20, { 0, below + 20, width, 20 });
-    section ("view", viewTop(), { "colours", "cables", "signal" });
+    section ("view", viewTop(), { "colours", "lines", "cables", "signal" });
 }
 
 void SettingsPanel::paint (juce::Graphics& g) { g.fillAll (theme::paper().withAlpha (0.8f)); }
 
 void SettingsPanel::resized()
 {
-    box.setBounds (getLocalBounds().withSizeKeepingCentre (460, viewTop() + rowHeight * 3 + 46));
+    box.setBounds (getLocalBounds().withSizeKeepingCentre (460, viewTop() + rowHeight * 4 + 46));
     const auto place = [] (int y, const juce::Array<juce::ComboBox*>& boxes)
     {
         for (auto* c : boxes)
@@ -241,7 +244,7 @@ void SettingsPanel::resized()
         }
     };
     place (audioTop, audioRows());
-    place (viewTop(), { &colours, &cables, &signal });
+    place (viewTop(), { &colours, &lines, &cables, &signal });
     controlPanel.setBounds (20, box.getHeight() - 40, 130, 24);
     done.setBounds (340, box.getHeight() - 40, 100, 24);
 }
@@ -266,6 +269,7 @@ MainComponent::MainComponent (const File& dataFolder)
 {
     folder.getChildFile ("Rigs").createDirectory();
     theme::light = settings->getBoolValue ("light");
+    theme::bold = settings->getBoolValue ("bold");
     look.refresh();
     juce::LookAndFeel::setDefaultLookAndFeel (&look);
 
@@ -290,6 +294,7 @@ MainComponent::MainComponent (const File& dataFolder)
     panel.onView = [this] (const ViewOptions& v)
     {
         if (v.light != theme::light)                    setLight (v.light);
+        if (v.bold != theme::bold)                      setBold (v.bold);
         if (v.bentCables != canvas.hasBentCables())     setBentCables (v.bentCables);
         if (v.signal != canvas.getSignalStyle())        setSignalStyle (v.signal);
     };
@@ -394,8 +399,8 @@ void MainComponent::startAudio()
     const auto session = folder.getChildFile ("session.namrig");
     const auto xml = juce::parseXML (session);
     const auto rig = settings->getValue ("rig");
-    const bool loaded = xml != nullptr && engine.load (juce::ValueTree::fromXml (*xml), ! crashed,
-                                                       File::isAbsolutePath (rig) && File (rig).existsAsFile() ? rig : String());
+    const bool loaded = xml != nullptr && loadRig (*xml, ! crashed,
+                                                  File::isAbsolutePath (rig) && File (rig).existsAsFile() ? rig : String());
 
     if (! loaded)
         newRig (0);
@@ -454,10 +459,20 @@ File MainComponent::rigFile() const
     return File::isAbsolutePath (engine.document) ? File (engine.document) : File();
 }
 
+bool MainComponent::loadRig (const juce::XmlElement& xml, bool withPlugins, const String& document)
+{
+    const auto rig = juce::ValueTree::fromXml (xml);
+    if (! engine.load (rig, withPlugins, document))
+        return false;
+    if ((int) rig["version"] < 2)
+        canvas.makeRoomForSwitches();
+    return true;
+}
+
 void MainComponent::openRig (const File& f)
 {
     const auto xml = juce::parseXML (f);
-    if (xml == nullptr || ! engine.load (juce::ValueTree::fromXml (*xml), true, f.getFullPathName()))
+    if (xml == nullptr || ! loadRig (*xml, true, f.getFullPathName()))
     {
         say ("Can't read " + f.getFileName() + ": not a NamRig file, or it is damaged");
         return;
@@ -669,10 +684,22 @@ void MainComponent::setSignalStyle (Canvas::Signal s)
     refreshPanel();
 }
 
+void MainComponent::setBold (bool bold)
+{
+    theme::bold = bold;
+    settings->setValue ("bold", bold);
+    themeChanged();
+}
+
 void MainComponent::setLight (bool light)
 {
     theme::light = light;
     settings->setValue ("light", light);
+    themeChanged();
+}
+
+void MainComponent::themeChanged()
+{
     look.refresh();
     sendLookAndFeelChange();
     canvas.themeChanged();
@@ -757,8 +784,8 @@ void MainComponent::paint (juce::Graphics& g)
 {
     g.fillAll (theme::paper());
     g.setColour (theme::ink());
-    g.fillRect (0, barHeight - 1, getWidth(), 1);
-    g.fillRect (0, getHeight() - statusHeight, getWidth(), 1);
+    g.fillRect (0, barHeight - theme::rule(), getWidth(), theme::rule());
+    g.fillRect (0, getHeight() - statusHeight, getWidth(), theme::rule());
     theme::text (g, "NAMRIG", 14, { 0, 0, 100, barHeight }, 14, true);
 
     const auto line = getLocalBounds().removeFromBottom (statusHeight).withTrimmedTop (1);
@@ -879,6 +906,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const String&)
         item (m, arrange, "Arrange blocks", "cmd L");
         item (m, showAll, "Show everything", "cmd 0");
         item (m, invert, "Black on white", "cmd I", true, theme::light);
+        item (m, bolder, "Bold lines and icons", {}, true, theme::bold);
         m.addSeparator();
         item (m, straightCables, "Straight cables", canvas.hasBentCables() ? "cmd B" : "", true, ! canvas.hasBentCables());
         item (m, bentCables, "Bent cables", canvas.hasBentCables() ? "" : "cmd B", true, canvas.hasBentCables());
@@ -938,6 +966,7 @@ void MainComponent::run (int command)
         case arrange:   canvas.arrange(); break;
         case showAll:   canvas.showAll(); break;
         case invert:    setLight (! theme::light); break;
+        case bolder:    setBold (! theme::bold); break;
         case straightCables: setBentCables (false); break;
         case bentCables:     setBentCables (true); break;
         case waves:  setSignalStyle (Canvas::Signal::waves); break;

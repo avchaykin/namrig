@@ -164,7 +164,7 @@ void Canvas::tick (double seconds)
         if (visible && style == Signal::dashes && f.signal != before)
             for (auto& c : app.engine.getCables())
                 if (c.src.uid == uid && carriesSignal (c))
-                    repaintAlong (pathOf (c));
+                    repaint (pathOf (c).getBounds().expanded (3).transformedBy (transform()).getSmallestIntegerContainer().expanded (1));
     }
 }
 
@@ -192,29 +192,25 @@ void Canvas::frame (double seconds)
     if (! isMoving() || ! isShowing())
         return;
 
+    // One area, although blocks lie in it: macOS loses some of many small ones, and then a
+    // cable consists of pieces from different moments.
+    repaint (movingArea());
+}
+
+/** Around all cables on which something moves. */
+Rectangle<int> Canvas::movingArea() const
+{
+    Rectangle<float> area;
     for (auto& c : app.engine.getCables())
     {
         const auto it = flows.find (c.src.uid);
         if (it == flows.end() || it->second.still > Flow::length || ! carriesSignal (c))
             continue;
         const auto path = pathOf (c);       // until the last of the sound has left it
-        if ((float) (it->second.still - 5) * waveSpeed / (float) flowRate <= path.getLength()
-             && path.getBounds().expanded (waveHeight).transformedBy (transform()).intersects (getLocalBounds().toFloat()))
-            repaintAlong (path);
+        if ((float) (it->second.still - 5) * waveSpeed / (float) flowRate <= path.getLength())
+            area = area.getUnion (path.getBounds().expanded (waveHeight + 1));
     }
-}
-
-/** Only along the cable: the rectangle around it may cover many blocks. */
-void Canvas::repaintAlong (const juce::Path& cable)
-{
-    const auto points = pointsAlong (cable, 12.0f);
-    for (size_t i = 0; i + 1 < points.size(); i += 5)
-    {
-        auto area = Rectangle<float> (points[i], points[i + 1]);
-        for (auto j = i + 2; j <= juce::jmin (i + 5, points.size() - 1); ++j)
-            area = area.getUnion ({ points[j], points[j] });
-        repaint (area.expanded (waveHeight).transformedBy (transform()).getSmallestIntegerContainer().expanded (1));
-    }
+    return area.isEmpty() ? Rectangle<int>() : area.transformedBy (transform()).getSmallestIntegerContainer().expanded (1).getIntersection (getLocalBounds());
 }
 
 float Canvas::Flow::at (float samplesAgo) const
@@ -261,7 +257,7 @@ std::vector<Canvas::Circle> Canvas::circlesAlong (NodeID source, float length, f
     for (auto d = first < 0 ? first + circleGap : first; d <= length; d += circleGap)
         // Weak sound is visible, too. The largest circle still fits behind the port that it comes from.
         if (const auto loudness = loudnessAt (source, d); loudness > 0)
-            circles.push_back ({ d, juce::jmin (loudness * 12, 1.6f + loudness * loudness * 3.2f) });
+            circles.push_back ({ d, juce::jmin (loudness * 12, 1.6f + loudness * loudness * 3.2f) * (theme::bold ? 1.4f : 1.0f) });
     return circles;
 }
 
@@ -443,6 +439,25 @@ void Canvas::makeRoom (NodeID block, int widthBefore, int widthAfter, int height
                     return;
     for (auto& [id, area] : moving)
         engine.setPosition (id, area.getPosition() + Point<int> (delta, 0));
+}
+
+void Canvas::makeRoomForSwitches()
+{
+    sync();
+    auto& engine = app.engine;
+    for (auto id : engine.getNodes())
+    {
+        if (engine.getPedals (id).empty() || engine.isCollapsed (id))
+            continue;
+        if (engine.isVertical (id))
+        {
+            const auto width = NodeView::cardWidthFor (engine, id);
+            makeRoom (id, width - NodeView::footGap - NodeView::footWidth, width);
+            sync();
+        }
+        pushDown (id);
+        sync();
+    }
 }
 
 /** Moves blocks down that are covered by this one, and those covered by them. */
@@ -788,6 +803,7 @@ void Canvas::paintCables (juce::Graphics& g)
         g.setColour (dim ? theme::dim() : theme::ink());
         g.strokePath (p, juce::PathStrokeType (thickness));
     };
+    const auto normal = theme::bold ? 2.6f : 1.4f, thick = theme::bold ? 4.5f : 3.0f;
 
     const auto ways = isMoving() ? waysBefore() : std::map<juce::uint32, float>();
     for (auto& c : app.engine.getCables())
@@ -803,13 +819,13 @@ void Canvas::paintCables (juce::Graphics& g)
             g.setColour (theme::ink());
             const auto it = flows.find (c.src.uid);
             if (it != flows.end() && it->second.still <= Flow::length)
-                g.fillPath (wavePath (p, c.src, ways.at (c.src.uid), strong ? 3.0f : 1.4f));
+                g.fillPath (wavePath (p, c.src, ways.at (c.src.uid), strong ? thick : normal));
             else
-                line (p, strong ? 3.0f : 1.4f);
+                line (p, strong ? thick : normal);
         }
         else if (style == Signal::circles && open)
         {
-            line (p, strong ? 3.0f : 1.4f);
+            line (p, strong ? thick : normal);
             constexpr float step = 3;
             const auto points = pointsAlong (p, step);
             if (points.size() < 2)
@@ -823,13 +839,13 @@ void Canvas::paintCables (juce::Graphics& g)
         }
         else if (strong || style != Signal::dashes || (open && hasSignal (c.src)))
         {
-            line (p, strong ? 3.0f : 1.4f, ! open && ! strong);
+            line (p, strong ? thick : normal, ! open && ! strong);
         }
         else    // silence, like "- - -"
         {
             juce::Path dashed;
             const float pattern[] = { 5.0f, 4.0f };
-            juce::PathStrokeType (1.0f).createDashedStroke (dashed, p, pattern, 2);
+            juce::PathStrokeType ((float) theme::rule()).createDashedStroke (dashed, p, pattern, 2);
             g.setColour (theme::dim());
             g.fillPath (dashed);
         }
@@ -839,7 +855,7 @@ void Canvas::paintCables (juce::Graphics& g)
         if (const auto* v = view (pending->node))
         {
             const auto port = v->portPosition (pending->fromInput, pending->port);
-            line (pending->fromInput ? cablePath (pending->at, port) : cablePath (port, pending->at), 1.4f);
+            line (pending->fromInput ? cablePath (pending->at, port) : cablePath (port, pending->at), normal);
         }
 }
 
@@ -858,7 +874,7 @@ void Canvas::paint (juce::Graphics& g)
     juce::RectangleList<float> dots;
     for (auto y = first (origin().y, clip.getY()); y < clip.getBottom(); y += step)
         for (auto x = first (origin().x, clip.getX()); x < clip.getRight(); x += step)
-            dots.addWithoutMerging ({ x, y, 1.0f, 1.0f });
+            dots.addWithoutMerging ({ x, y, (float) theme::rule(), (float) theme::rule() });
     g.fillRectList (dots);
 
     {

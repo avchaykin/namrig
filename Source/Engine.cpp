@@ -674,7 +674,7 @@ void Engine::updateRouting()
 ValueTree Engine::snapshot (const std::function<bool (NodeID)>& heavy) const
 {
     ValueTree rig (ids::rig);
-    rig.setProperty (ids::version, 1, nullptr);
+    rig.setProperty (ids::version, 2, nullptr);      // 2: boards have a large switch for each pedal
     rig.setProperty (ids::bpm, bpm.load(), nullptr);
 
     for (auto id : getNodes())

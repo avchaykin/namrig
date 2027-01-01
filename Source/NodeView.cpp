@@ -29,17 +29,7 @@ NodeView::NodeView (App& a, Canvas& c, NodeID nodeId, NodeID boardId) : id (node
 
     power.setTitle ("Bypass");
     power.getProperties().set ("plain", true);
-    power.onClick = [this]
-    {
-        if (auto* p = proc())
-        {
-            app.engine.beginEdit();
-            p->bypassed = ! p->bypassed;
-            app.engine.syncBoards();
-            canvas.refreshNodes();
-            canvas.edited();
-        }
-    };
+    power.onClick = [this] { togglePower(); };
     addAndMakeVisible (power);
 
     const auto button = [this] (juce::TextButton& b, const char* text, const char* tip, std::function<void()> action)
@@ -63,6 +53,18 @@ NodeView::NodeView (App& a, Canvas& c, NodeID nodeId, NodeID boardId) : id (node
 
     build();
     refresh();
+}
+
+void NodeView::togglePower()
+{
+    if (auto* p = proc())
+    {
+        app.engine.beginEdit();
+        p->bypassed = ! p->bypassed;
+        app.engine.syncBoards();
+        canvas.refreshNodes();
+        canvas.edited();
+    }
 }
 
 ParamSlider& NodeView::slider (const char* name)
@@ -279,7 +281,7 @@ int NodeView::cardWidthFor (const Engine& e, NodeID id)
         sum += w + plusSize;
         widest = juce::jmax (widest, w);
     }
-    return boardMargin * 2 + (e.isVertical (id) ? widest : sum);
+    return boardMargin * 2 + (e.isVertical (id) ? widest + footGap + footWidth : sum);
 }
 
 void NodeView::setCollapsed (bool shouldBe)
@@ -328,6 +330,22 @@ void NodeView::layoutPedals (const std::vector<NodeView*>& list)
         plus[i]->setButtonText (count == 0 ? "+ add effect" : "+");
     }
 
+    while (feet.size() < count)
+    {
+        const auto i = (size_t) feet.size();
+        auto* b = feet.add (new juce::TextButton());
+        b->setTitle ("Pedal on or off");
+        b->getProperties().set ("big", true);
+        b->onClick = [this, i]
+        {
+            if (i < pedals.size())
+                pedals[i]->togglePower();
+        };
+        addAndMakeVisible (b);
+    }
+    for (int i = 0; i < feet.size(); ++i)
+        feet[i]->setVisible (i < count);
+
     // The board is exactly as large as its contents.
     const auto width = cardWidthFor (app.engine, id);
     auto x = overhang + boardMargin, y = top;
@@ -340,15 +358,17 @@ void NodeView::layoutPedals (const std::vector<NodeView*>& list)
     }
     else if (vertical)
     {
+        const auto column = width - footGap - footWidth;
         for (int i = 0; i <= count; ++i)
         {
-            plus[i]->setBounds (overhang + width / 2 - 14, y + 3, 28, plusSize - 6);
+            plus[i]->setBounds (overhang + column / 2 - 14, y + 3, 28, plusSize - 6);
             y += plusSize;
             if (i < count)
             {
                 auto& v = *pedals[(size_t) i];
                 v.setVisible (true);
-                v.setTopLeftPosition ((width - v.card().getWidth()) / 2, y);
+                v.setTopLeftPosition ((column - v.card().getWidth()) / 2, y);
+                feet[i]->setBounds (overhang + width - boardMargin - footWidth, y, footWidth, v.getHeight());
                 y += v.getHeight();
             }
         }
@@ -366,12 +386,32 @@ void NodeView::layoutPedals (const std::vector<NodeView*>& list)
                 v.setVisible (true);
                 v.setTopLeftPosition (x - overhang, top);
                 height = juce::jmax (height, v.getHeight());
+                feet[i]->setBounds (x, 0, v.card().getWidth(), footHeight);
                 x += v.card().getWidth();
             }
         }
+        height += footGap;      // all in one line, below the tallest pedal
+        for (int i = 0; i < count; ++i)
+            feet[i]->setTopLeftPosition (feet[i]->getX(), top + height);
+        height += footHeight;
     }
+    refreshFeet();
     setSize (width + overhang * 2, top + height + boardMargin);
     resized();
+}
+
+void NodeView::refreshFeet()
+{
+    const auto* p = proc();
+    for (size_t i = 0; i < pedals.size() && (int) i < feet.size(); ++i)
+        if (const auto* pedal = pedals[i]->proc())
+        {
+            auto& b = *feet[(int) i];
+            b.setToggleState (! pedal->bypassed, juce::dontSendNotification);
+            b.setButtonText (pedal->bypassed ? "OFF" : "ON");
+            b.setTooltip (pedal->bypassed ? "Bypassed: click to switch on" : "Click to bypass");
+            b.setAlpha (p != nullptr && p->bypassed ? 0.45f : 1.0f);      // the whole board is off
+        }
 }
 
 int NodeView::slotAt (juce::Point<int> at, NodeID except) const
@@ -575,6 +615,7 @@ void NodeView::refresh()
         direction.setButtonText (vertical ? utf ("↓") : utf ("→"));
         direction.setTooltip (vertical ? "In a column. Click for a row" : "In a row. Click for a column");
         tip = String (count) + (count == 1 ? " effect" : " effects");
+        refreshFeet();
     }
     else if (p->kind == "gate")
         info = "silences hum between notes";
@@ -767,11 +808,12 @@ void NodeView::paint (juce::Graphics& g)
         }
 
         g.setColour (selected ? theme::paper() : theme::ink());
+        const auto beside = theme::bold && ! isPedal() ? 2.0f : 0.0f;       // the ports are larger
         const auto name = p->kind == "nam" ? String ("NAM") : p->kind == "cab" ? String ("CAB") : p->displayName().toUpperCase();
-        theme::text (g, theme::shorten (name, isPedal() ? 19 : 27), (float) c.getX() + margin, header, theme::fontSize, true);
+        theme::text (g, theme::shorten (name, isPedal() ? 19 : 27), (float) c.getX() + margin + beside, header, theme::fontSize, true);
 
         g.setColour (theme::ink());
-        g.fillRect (c.getX(), headerHeight, c.getWidth(), 1);
+        g.fillRect (c.getX(), headerHeight, c.getWidth(), theme::rule());
         theme::frame (g, c, selected);
 
         const auto line = c.reduced (margin, 0).withY (headerHeight + 3).withHeight (18);
@@ -781,7 +823,7 @@ void NodeView::paint (juce::Graphics& g)
         g.setColour (theme::dim());
         for (auto& r : rows)
             if (r.label.isNotEmpty())
-                theme::text (g, r.label, (float) line.getX(), r.items[0].first->getBounds());
+                theme::text (g, r.label, (float) line.getX() + beside, r.items[0].first->getBounds());
 
     }
 
@@ -790,9 +832,9 @@ void NodeView::paint (juce::Graphics& g)
         // The signal runs through the row: ──[+]──[pedal]──[+]──
         g.setColour (theme::ink());
         if (vertical)
-            g.fillRect (c.getCentreX(), headerHeight, 1, c.getHeight() - headerHeight);
+            g.fillRect (plus[0]->getBounds().getCentreX(), headerHeight, theme::rule(), plus[(int) pedals.size()]->getBottom() - headerHeight);
         else
-            g.fillRect (c.getX(), plus[0]->getBounds().getCentreY(), c.getWidth(), 1);
+            g.fillRect (c.getX(), plus[0]->getBounds().getCentreY(), c.getWidth(), theme::rule());
         g.setColour (theme::paper());
         for (auto* b : plus)
             if (b->isVisible())
@@ -806,13 +848,14 @@ void NodeView::paint (juce::Graphics& g)
         {
             const auto at = juce::Point<int> (input ? overhang : getWidth() - overhang, portY (input, i)).toFloat();
             const bool hover = hoverPort == i && hoverIsInput == input;
-            const auto r = (float) portRadius + (hover ? 2.0f : 0.0f);
+            const auto size = (float) portRadius + (! theme::bold ? 0.0f : collapsed ? 1.0f : 2.0f);      // collapsed, they are close together
+            const auto r = size + (hover ? 2.0f : 0.0f);
             const auto dot = Rectangle<float> (r * 2, r * 2).withCentre (at);
             const bool used = canvas.isPortUsed (id, input, i);
             g.setColour (used || hover ? theme::ink() : theme::paper());
             g.fillEllipse (dot);
             g.setColour (theme::ink());
-            g.drawEllipse (dot, 1.0f);
+            g.drawEllipse (dot, (float) theme::rule());
         }
 }
 
