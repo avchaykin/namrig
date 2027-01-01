@@ -1151,6 +1151,32 @@ private:
         check (m.loadRig (*rig.createXml(), true, {}) && crooked() == 0, "a recorder of an older rig keeps its straight cables");
         const auto last = e.getNodes()[e.getNodes().size() - 1], list = e.getNodes()[e.getNodes().size() - 2];
         check (e.get (last)->kind == "gate" && e.get (list)->kind == "recorder" && e.getPosition (last).y > e.getPosition (list).y + findView (m, list)->getHeight(), "and what was below it makes room");
+
+        // Small switches are taller than they were.
+        m.newRig (0);
+        canvas.select (e.getNodes()[1]);
+        canvas.addItem ("block:switchout");
+        canvas.arrange();
+        const auto small = canvas.getSelectedNode();
+        canvas.toggleCollapsed (small);
+        canvas.arrange();
+        constexpr int more = (NodeView::squarePitch - NodeView::portPitch) * 3;
+        const auto was = e.getPosition (small);
+        e.setPosition (small, was + juce::Point<int> (0, more / 2));
+        const auto under = e.add ("gate", was + juce::Point<int> (0, more / 2 + findView (m, small)->getHeight() - more + 12));
+        juce::ignoreUnused (under);
+        rig = e.save();
+        rig.setProperty ("version", 4, nullptr);
+        bool covered = false;
+        const bool loads = m.loadRig (*rig.createXml(), true, {});
+        for (auto id : e.getNodes())
+            if (e.get (id)->kind == "switchout")
+            {
+                check (loads && e.getPosition (id) == was, "a small switch of an older rig stays in line");
+                for (auto other : e.getNodes())
+                    covered = covered || (other != id && findView (m, other)->getBounds().intersects (findView (m, id)->getBounds().reduced (NodeView::overhang, 0)));
+            }
+        check (! covered, "and what was below it makes room");
         return failures;
     }
 
@@ -1409,6 +1435,12 @@ private:
             e.undo();
             canvas.sync();
             check (! e.get (id)->param ("mute")->on() && ! mute.getToggleState() && mute.getButtonText() == "mute", "volume: undo lets it through again");
+            mute.onClick();
+            buttonOf (v, "Bypass")->onClick();
+            check (! mute.getToggleState() && ! mute.isEnabled(), "volume: switched off, it isn't shown as muted");
+            buttonOf (v, "Bypass")->onClick();
+            check (mute.getToggleState() && mute.isEnabled(), "volume: and on again, it is");
+            mute.onClick();
 
             // Copied with the keyboard.
             const auto key = [&] (char c) { return m.keyPressed (juce::KeyPress (c, juce::ModifierKeys::commandModifier, 0)); };
@@ -1672,6 +1704,16 @@ private:
             check (! selectedRec.isVisible(), "pedals for the selected channel are hidden");
             midi.onClick();
             run (480);
+            {
+                e.beginEdit();
+                const auto at = e.getPosition (below);
+                e.setPosition (below, { at.x, v.getY() + v.getHeight() - 30 });
+                e.beginEdit();
+                e.undo();
+                canvas.positionsRestored();
+                run (480);
+                check (! findView (m, below)->getBounds().intersects (v.getBounds()), "nothing is covered while pedals are assigned");
+            }
             check (selectedRec.isVisible() && v.getHeight() > closed && midi.getBounds() == midiAt && v.getLocalBounds().contains (selectedRec.getBounds()) && selectedRec.getButtonText() == "selected rec: -", "until pedals are assigned");
             selectedRec.onClick();
             LooperProcessor::midi.add (juce::MidiMessage::controllerEvent (1, 64, 127));
@@ -1778,6 +1820,25 @@ private:
                     texts << b->getButtonText();
                 }
                 check (fine && texts == e.switchKeys (ids[(size_t) which]), "small, it shows square buttons: " + texts);
+                {
+                    // Also while it is selected: the frame of each button differs from what is around it.
+                    m.getCanvas().select (ids[(size_t) which]);
+                    const auto image = v.createComponentSnapshot (v.getLocalBounds(), true, 1.0f);
+                    int seen = 0;
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        const auto b = buttonOf (v, ("Position " + juce::String (i + 1)).toRawUTF8())->getBounds();
+                        float least = 1, most = 0;
+                        for (int x = b.getX() - 2; x < b.getRight() + 2; ++x)
+                        {
+                            const auto bright = image.getPixelAt (x, b.getCentreY()).getBrightness();
+                            least = juce::jmin (least, bright);
+                            most = juce::jmax (most, bright);
+                        }
+                        seen += most - least > 0.4f ? 1 : 0;
+                    }
+                    check (seen == 4, "all of them can be seen while it is selected: " + juce::String (seen));
+                }
                 buttonOf (v, "Position 3")->onClick();
                 check (sw->position() == 2 && buttonOf (v, "Position 3")->getToggleState() && ! buttonOf (v, "Position 1")->getToggleState(), "which work");
                 e.undo();

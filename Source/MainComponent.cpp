@@ -513,6 +513,8 @@ bool MainComponent::loadRig (const juce::XmlElement& xml, bool withPlugins, cons
         canvas.keepPortsInPlace();
     else if ((int) rig["version"] < 4)
         canvas.makeRoomForLists();
+    if (const int version = rig["version"]; version == 3 || version == 4)       // before, all sizes are corrected above
+        canvas.makeRoomForSquares();
     return true;
 }
 

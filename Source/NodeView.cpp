@@ -753,9 +753,10 @@ void NodeView::refresh()
     {
         const bool muted = p->param ("mute")->on();
         mute->setButtonText (muted ? "muted" : "mute");
-        mute->setToggleState (muted, juce::dontSendNotification);
+        mute->setToggleState (muted && ! p->isOff(), juce::dontSendNotification);
+        mute->setEnabled (! p->isOff());
         mute->setTooltip (muted ? "Lets the signal through again" : "Cuts the signal off");
-        info = muted ? "the signal is cut off" : "changes the level";
+        info = p->isOff() ? "off: the signal passes unchanged" : muted ? "the signal is cut off" : "changes the level";
     }
     else if (p->kind == "gate")
         info = "silences hum between notes";
@@ -1158,7 +1159,8 @@ void NodeView::refreshLooper()
 
 bool NodeView::hasGrown() const
 {
-    return ! collapsed && std::any_of (loops.begin(), loops.end(), [] (auto* l) { return l->getHeight() > LoopDisplay::trackHeight; });
+    return ! collapsed && ((pedalRows > 0 && assigning)
+        || std::any_of (loops.begin(), loops.end(), [] (auto* l) { return l->getHeight() > LoopDisplay::trackHeight; }));
 }
 
 int NodeView::channelAt (juce::Point<int> at) const
@@ -1327,6 +1329,11 @@ void NodeView::paintCollapsed (juce::Graphics& g)
 
     auto text = c.reduced (margin, 0);
     const auto* sw = dynamic_cast<SwitchProcessor*> (p);
+    if (selected && ! positions.isEmpty())      // the buttons need the usual colour behind them
+    {
+        g.setColour (theme::paper());
+        g.fillRoundedRectangle (positions.getFirst()->getBounds().getUnion (positions.getLast()->getBounds()).expanded (2).toFloat(), theme::radius);
+    }
     for (const bool input : { true, false })
     {
         if (sw != nullptr && sw->choosesInput == input)

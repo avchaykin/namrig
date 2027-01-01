@@ -61,7 +61,7 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
-    /** A looper that is higher because a channel has several tracks. */
+    /** A looper that is higher because a channel has several tracks, or while pedals are assigned. */
     bool hasGrown() const;
 
 private:

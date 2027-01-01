@@ -148,6 +148,7 @@ public:
     /** Moves what these cables lead to to the right, with all that follows. */
     void moveBehind (const std::vector<Cable>&, int distance);
     void makeRoomForLists();        // of the last recordings
+    void makeRoomForSquares();      // of small switches
 private:
     void reshape (NodeID, const std::function<void()>& change);
     void remove (NodeID, bool joinNeighbours);

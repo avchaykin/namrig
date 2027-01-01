@@ -242,6 +242,12 @@ void LooperProcessor::readState (const juce::ValueTree& t)
         if (click->get() <= click->min)
             click->value = click->def;
     }
+    else if (! t.hasProperty ("p_clicking"))        // for a while there was one choice: off, from first rec, always
+    {
+        const auto old = (float) t["p_clicks"];
+        clicking->value = old > 0.5f ? 1.0f : 0.0f;
+        clickStarts->value = old > 1.5f ? 1.0f : 0.0f;
+    }
     if (! t.hasProperty ("p_live") && t.hasProperty ("p_thru"))      // before channels could be selected
         live->value = (float) ((float) t["p_thru"] > 0.5f ? Live::all : Live::off);
     if (std::exchange (keysKnown, true))
@@ -724,6 +730,8 @@ LooperProcessor::End LooperProcessor::endOf (const Track& t, int64 heard) const
         auto end = nearest (heard);
         if (u > 0 && end <= s.from + s.fadeIn)
             end = nearest (s.from) + u;     // at least one beat, or nothing would be left
+        while (u > 0 && end < s.head)
+            end += u;                       // in a very short loop, the writer can't stay far enough behind to take that back
         const auto played = juce::jmax (end - s.from, (int64) fade);
         return { played, played };
     }
@@ -851,14 +859,20 @@ void LooperProcessor::pressRecord (int channel, int64 now)
     const auto heard = now - latency;
     if (auto* below = lowest (channel))
     {
+        const auto start = below->start;
         if (! sounds (channel))
             pressPlay (channel, now);
+        // Started again from the beginning? Then what has not ended yet belongs to another time.
+        const bool restarted = below->start != start;
         const auto& s = below->sessions[0];
-        const bool closes = below->isNew() && heard < s.last;       // the next one begins right behind it
+        const bool closes = ! restarted && below->isNew() && heard < s.last;       // the next one begins right behind it
         if (modeOf (channel) != Mode::overtrack)
         {
             auto from = closes ? s.last : recent (nearest (heard), now);
-            if (auto& last = below->sessions[(size_t) juce::jmax (0, below->numSessions - 1)]; below->numSessions > 0 && last.dubs && last.to > from)
+            auto& last = below->sessions[(size_t) juce::jmax (0, below->numSessions - 1)];
+            if (below->numSessions > 0 && last.dubs && restarted)
+                last.to = juce::jmin (last.to, juce::jmax (last.head, heard) + last.fadeOut);      // no longer than it was heard
+            else if (below->numSessions > 0 && last.dubs && last.to > from)
             {
                 // The layer before goes on until the beat. A second one would be there twice until then.
                 if (last.head <= last.to - last.fadeOut && last.replaces == (modeOf (channel) == Mode::overwrite))
@@ -1014,6 +1028,12 @@ void LooperProcessor::perform (int action, int64 now)
     {
         if (! t.isUsed())
             return;
+        if (t.length == 0)      // it can't be heard yet, so it doesn't have to fade out
+        {
+            t.reset();
+            problem = Problem::none;
+            return;
+        }
         t.numSessions = 0;
         t.playing = false;
         t.moveTo = -1;
@@ -1315,8 +1335,8 @@ void LooperProcessor::publish (Loops& l)
         lengths[i] = t.length;
         if (grows (t))              // by rounds of the loop, or from two bars to four, and so on
         {
-            const auto done = juce::jmax (t.recorded(), t.length);
             starts[i] = t.sessions[0].from;
+            const auto done = juce::jmax (t.recorded(), t.length, t.stop - starts[i]);      // with room for the mark
             if (t.length > 0 && t.loop > 0)
                 lengths[i] = t.length;
             else if (t.loop > 0)
@@ -1382,8 +1402,10 @@ void LooperProcessor::publish (Loops& l)
                     state = State::closing;
                 if (t.loop == 0 && grows (t))
                 {
-                    position = t.recorded();
-                    round = line.start;
+                    // On the time line of the channel, which is that of a longer track if one was moved here.
+                    const auto at = s.from + t.recorded();
+                    position = juce::isPositiveAndNotGreaterThan (at - line.start, box) ? at - line.start : wrap (at - line.start, box);
+                    round = at - position;
                 }
             }
             if (t.isOpen() && t.sessions[(size_t) t.numSessions - 1].dubs)

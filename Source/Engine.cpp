@@ -718,7 +718,7 @@ bool Engine::routePlayer()
 ValueTree Engine::snapshot (const std::function<bool (NodeID)>& heavy) const
 {
     ValueTree rig (ids::rig);
-    rig.setProperty (ids::version, 4, nullptr);      // 2: boards have a large switch for each pedal; 3: ports are in the middle; 4: recorders have a list
+    rig.setProperty (ids::version, 5, nullptr);      // 2: boards have a large switch for each pedal; 3: ports are in the middle; 4: recorders have a list; 5: small switches have buttons
     rig.setProperty (ids::bpm, bpm.load(), nullptr);
 
     for (auto id : getNodes())

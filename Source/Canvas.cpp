@@ -683,6 +683,14 @@ void Canvas::makeRoomForLists()
             keepMiddle (id, view (id)->getHeight() - NodeView::listHeight);
 }
 
+void Canvas::makeRoomForSquares()
+{
+    sync();
+    for (auto id : app.engine.getNodes())
+        if (dynamic_cast<SwitchProcessor*> (app.engine.get (id)) != nullptr && app.engine.isCollapsed (id))
+            keepMiddle (id, view (id)->getHeight() - (NodeView::squarePitch - NodeView::portPitch) * (SwitchProcessor::positions - 1));
+}
+
 void Canvas::toggleVertical (NodeID board)
 {
     auto& engine = app.engine;

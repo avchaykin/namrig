@@ -1858,6 +1858,107 @@ static void testLoopMarks()
         check (r.l().hasUnsavedLoops(), "not with the layer");
     }
 
+    // Stopped before the bar is over, and begun again at once: everything starts from the beginning.
+    for (const int mode : { 0, 1, 2 })
+    {
+        L::roundTrip = 900;
+        LoopRig r;
+        juce::int64 pulse = -1;
+        r.player = [&pulse] (juce::int64 t) { return t == pulse + 900 ? 0.5f : 0.0f; };       // played in time with what is heard
+        set (r, "snap", 2);
+        tap (r, 0, L::record, bar * 4);
+        tap (r, 0, L::record, bar * 4);
+        set (r, "mode1", mode);
+        tap (r, 0, L::record, beat * 10.5);
+        tap (r, 0, L::play, beat * 0.3);
+        const auto start = r.time;
+        pulse = start + beat * 2;
+        tap (r, 0, L::record, beat * 3.9);
+        tap (r, 0, L::record, bar * 8);
+        juce::int64 found = -1;
+        for (auto t = start + bar * 4; t < start + bar * 8; ++t)
+            if (std::abs (r.heard[(size_t) t]) > 0.3f)
+                found = t - start - bar * 4;
+        check (found == beat * 2, "mode " + String (mode) + ": stopped and begun again, a note stays on its beat: " + String ((double) found / beat, 3));
+        L::roundTrip = 0;
+    }
+
+    // A longer track comes to a first recording: one time line for both.
+    {
+        LoopRig r;
+        set (r, "snap", 2);
+        tap (r, 0, L::record, bar * 4);
+        tap (r, 0, L::record, bar * 1.5);
+        tap (r, 1, L::record, bar * 0.9);
+        r.l().moveTrack (picture (r, 0).slot, 1);
+        r.play (beat);
+        const auto a = picture (r, 1, 0), b = picture (r, 1, 1);
+        check (r.l().tracksOf (1).size() == 2 && a.box == b.box && std::abs (a.position - b.position) < 1000, "the recording and the track that was moved to it have the same position");
+        const auto& recording = a.state == State::recording ? a : b;
+        check (recording.stop > recording.position - beat * 2 && recording.stop < recording.position + beat * 2, "and the mark is near it");
+    }
+
+    // Loops that are shorter than what recordings snap to.
+    for (const int beats : { 1, 2, 3 })
+    {
+        LoopRig r;
+        set (r, "snap", 1);
+        tap (r, 0, L::record, beat * beats);
+        tap (r, 0, L::record, beat * (8 - beats));      // until a bar begins
+        set (r, "snap", 2);
+        set (r, "mode1", 2);
+        tap (r, 0, L::record, beat * 1.4);
+        const auto p = picture (r, 0, 1);
+        const auto ahead = p.stop - p.position;
+        tap (r, 0, L::record, 480);
+        const auto q = picture (r, 0, 1);
+        check (p.box >= beat * 4 && ahead > beat && q.stop - q.position > 0 && std::abs (q.stop - q.position - ahead + 480) < 1000, String (beats) + " beats: the mark has room and stays");
+        r.play (bar * 2);
+        r.l().press (L::clear);
+        r.play (4800);
+        // A layer on it ends where the mark says.
+        set (r, "snap", 1);
+        tap (r, 0, L::record, beat * beats);
+        tap (r, 0, L::record, beat * (8 - beats));      // until a bar begins
+        set (r, "snap", 2);
+        set (r, "mode1", 0);
+        tap (r, 0, L::record, beat * 5.7);
+        const auto layer = picture (r, 0);
+        tap (r, 0, L::record, 480);
+        const auto closing = picture (r, 0);
+        check (closing.stop < 0 ? layer.cuts : closing.stop == layer.stop, String (beats) + " beats: a layer, too");
+    }
+
+    // A recording that is removed makes room for another one.
+    {
+        LoopRig r;
+        set (r, "mode1", 2);
+        for (int i = 0; i < L::maxTracks - 1; ++i)
+        {
+            tap (r, 0, L::record, 9600);
+            tap (r, 0, L::record, 4800);
+        }
+        tap (r, 0, L::record, 9600);
+        const auto all = r.l().tracksOf (0);
+        check (all.size() == (size_t) L::maxTracks, "sixteen tracks");
+        r.l().removeTrack (all.back().slot);
+        r.play (4800);
+        tap (r, 1, L::record, 9600);
+        check (r.l().tracksOf (1).size() == 1 && r.l().errorText().isEmpty(), "one is removed while it is recorded, and there is room again");
+    }
+
+    // The click was one choice for a while.
+    for (const int old : { 0, 1, 2 })
+    {
+        LooperProcessor a, b;
+        juce::ValueTree t ("block");
+        a.writeState (t, false);
+        t.removeProperty ("p_clicking", nullptr);
+        t.setProperty ("p_clicks", old, nullptr);
+        b.readState (t);
+        check (b.clicks() == (old > 0) && b.param ("clicks")->on() == (old == 2), "click " + String (old) + " of an older rig");
+    }
+
     // Recordings that begin while the user interface is busy.
     {
         LoopRig r (48000, "looper1");
