@@ -14,6 +14,8 @@ Blocks on a canvas are joined by cables: in a line, split into parallel paths, m
 - [Build a pedalboard](#build-a-pedalboard)
 - [Switch sounds, guitars or outputs while playing](#switch-sounds-guitars-or-outputs-while-playing)
 - [Record what you play](#record-what-you-play)
+- [Play along with yourself: the looper](#play-along-with-yourself-the-looper)
+- [See your sound](#see-your-sound)
 - [Keep a large rig clear](#keep-a-large-rig-clear)
 - [Get low latency](#get-low-latency)
 - [Look something up: blocks, cables, shortcuts](#reference) · [Solve a problem](#if-something-goes-wrong) · [Build it from source](docs/building.md)
@@ -111,10 +113,54 @@ or behind one amplifier to record only that one. It doesn't change the sound, an
 - **Trim silence** leaves out the silence at the beginning and the end, when you save. `Below` sets what counts as silence:
   raise it if hum is kept, lower it if soft notes are cut off. You can change it and save again.
 - **Where are the files?** In `NamRig` in your Music folder. Click the folder's name to choose another one, `show` to open it.
-- **Nothing gets lost:** while you play, the recording is written to a `.wav` file in the same folder. It stays there
-  until the take is saved as an MP3 and you record the next one, or you press `delete`.
+- **The last five recordings** are listed in the block. Click one to hear it in your usual player.
+  `to mp3` converts a `.wav` with the `Trim silence` setting of the block, and moves the `.wav` to the trash. `show` opens the folder of an MP3.
+- **Nothing gets lost:** while you play, the recording is written to a `.wav` file in the same folder. It goes to
+  the trash when the take is saved as an MP3 and you record the next one, or when you press `delete`.
 
 MP3s have 256 kbit/s. If a recording is too loud for an MP3, all of it is made softer instead of distorting.
+
+## Play along with yourself: the looper
+
+![A looper with three loops that play and one that is being recorded](docs/images/looper.png)
+
+A **Looper** (in `blocks`) has four loops. Usually it goes behind the amplifier, before the output.
+
+1. Press `rec` and play. Press `end`: the loop plays from now on.
+2. Press `dub` to play on top of it, and `end` when you are done. Or record the next loop.
+3. `stop` and `clear` are for one loop, `stop all` is for all of them.
+
+- **Add or replace?** `overdub` adds what you play to the loop. Click it to change it to `overwrite`, which replaces that part of the loop.
+- **Stay on the beat:** set `snap` to beats or bars. Recordings then begin and end at the nearest beat. If you press
+  too late, what was played after the beat is cut off; if you press too early, the recording goes on until the beat.
+  A recording is at least one beat or bar long.
+- **Which beat?** Set the tempo at the top. The first recording starts the beat, or you turn up `Click` and play to that.
+  The tempo of loops can't change afterwards. Clear all of them to use another one.
+- **Hear the click only in your headphones:** connect port `C` to another Output block.
+- **Separate inputs and outputs:** each loop has its own ports, `1` to `4`. A port without a cable uses the one above it,
+  so one cable on each side is enough for all loops.
+- **Doubled sound?** If your guitar already reaches the output another way, switch off `Hear input`.
+- **Keep the loops:** `save wav` writes them to the folder of your recordings. They are not part of the rig file, and are
+  gone when you close NamRig; it asks before that. A layer can't be undone, so save before you try something.
+
+What you play is placed where you heard it, so the latency of your devices doesn't shift it. A loop can last five minutes.
+
+**With your feet:** connect a MIDI pedal board, and press `midi` in the block. Click a button, such as `rec`, then press the pedal.
+Click it twice to remove the pedal. Press `midi` again to finish. Notes, controllers and program changes of all connected
+MIDI devices work, and the rig remembers them.
+
+## See your sound
+
+![The spectrum of a guitar: now at the top, and the last seconds below](docs/images/spectrum.png)
+
+A **Spectrum** block (in `blocks`) shows the sound that passes through it, from 20 Hz to 20 kHz, and doesn't change it.
+
+- **Spectrum** is this moment. The thin line stays at the peaks for a while.
+- **Spectrogram** is the last seconds, with the newest at the top: the brighter (or darker, in light colours), the louder.
+- **Read a frequency:** point at it. Otherwise the loudest one is shown, with the name of its note.
+- `fast` follows quick notes, `fine pitch` tells low notes apart. `Freeze` stops the picture, `Floor` sets the softest sound that is shown.
+
+Put one before and one behind an amplifier to see what it adds.
 
 ## Keep a large rig clear
 
@@ -123,19 +169,22 @@ MP3s have 256 kbit/s. If a recording is too loud for an MP3, all of it is made s
 - **Make a block small:** double-click its title. Only its name and ports remain.
 - **Move around:** scroll to zoom, drag the background to move. The canvas has no edges.
 - **Tidy up:** `cmd L` arranges the blocks, `cmd 0` shows everything.
-- **On a standard (not Retina) display:** `settings` > `lines` > `bold` draws thicker lines and larger icons.
-- **Change the colours:** `settings` > `colours` has white on black, black on white, Monokai, Twilight, Dracula, Nord and Gruvbox.
-  `cmd I` switches to black on white and back.
+- **On a standard (not Retina) display:** the `lines` slider in `settings` makes lines thicker, and icons and ports larger. Try 2 px.
+- **Change the colours:** `settings` > `colours` has white on black, Monokai, Twilight, Dracula, Nord and Gruvbox, and a light
+  version of each. `cmd I` switches between dark and light.
 - **Change the cables:** `cmd B` for straight or bent ones. Sound can travel along the cables
   as [waves or circles](#cables).
 
-![A pedalboard with bold lines and large icons](docs/images/bold.png)
+![A pedalboard with lines of 2 px and large icons](docs/images/bold.png)
 
-Monokai, Twilight and Dracula:
+Monokai, Twilight and Dracula, then the light versions of Monokai, Dracula and Gruvbox:
 
 ![Monokai](docs/images/monokai.png)
 ![Twilight](docs/images/twilight.png)
 ![Dracula](docs/images/dracula.png)
+![Monokai light](docs/images/monokai-light.png)
+![Dracula light](docs/images/dracula-light.png)
+![Gruvbox light](docs/images/gruvbox-light.png)
 
 ## Get low latency
 
@@ -158,6 +207,8 @@ Monokai, Twilight and Dracula:
 | Split, Mix | Divide the signal into two paths, and join paths |
 | Input switch, Output switch | Choose one of four paths |
 | Recorder | Records, and saves as MP3 |
+| Looper | Four loops, with a click and MIDI control |
+| Spectrum | Shows the frequencies in the sound |
 
 ### Cables
 
@@ -189,7 +240,7 @@ A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides 
 | `cmd Z`, `shift cmd Z` | undo, redo |
 | `cmd N`, `cmd O`, `cmd S` | new, open, save |
 | `cmd L`, `cmd 0` | arrange, show everything |
-| `cmd B`, `cmd I` | straight or bent cables, black on white and back |
+| `cmd B`, `cmd I` | straight or bent cables, dark or light colours |
 | `cmd ,` | settings |
 | scroll, `shift` + scroll | zoom, move |
 
@@ -200,6 +251,8 @@ A cable carries a stereo pair. `settings` > `signal` (or the View menu) decides 
 | No sound | Press `muted`. Check the devices in `settings` and the channels on the Input and Output blocks |
 | No input signal | Allow microphone access: System Settings > Privacy & Security on macOS, privacy settings (desktop apps) on Windows |
 | It says `Not connected` | Plug the interface in again, or choose another one in `settings`. NamRig mutes instead of using the built-in microphone |
+| The looper ignores a pedal | Press `midi` in the block: it says if no device is connected. Pedals must send a note, a program change, or a controller value of 64 or more |
+| Loops sound a little late or early | Check the latency in `settings`. Some devices report a wrong one |
 | Crackling | Choose a larger buffer, or `Lite` in the NAM block if the capture offers it |
 | A plugin is missing | Instruments are not listed. A plugin that crashes during the scan is skipped |
 | A plugin crashes NamRig at the start | The next start leaves plugins out. Press `Load plugin` on a block to try it again |

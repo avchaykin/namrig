@@ -4,7 +4,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
-/** Black and white or a colour scheme, thin lines, Geist Mono, and controls drawn with text. */
+/** Black and white or a colour scheme, each dark and light, thin lines, Geist Mono, and controls drawn with text. */
 namespace theme
 {
     struct Scheme
@@ -13,10 +13,21 @@ namespace theme
         juce::uint32 paper, ink, line, select, title, signal, value, on, alert;
     };
     enum { whiteOnBlack, blackOnWhite };                        // the first two schemes
+    /** Dark schemes have even numbers. The light version of each comes right after it. */
+    inline bool isLight (int s) { return s % 2 == 1; }
+    inline int otherVersion (int s) { return s ^ 1; }
     extern const std::vector<Scheme> schemes;
     extern int scheme;
 
-    extern bool bold;       // thicker lines and larger icons, for displays with large pixels
+    /** Of lines, in pixels. Icons and ports grow with it, and weak colours become stronger. */
+    extern float width;
+    constexpr float thinnest = 1, thickest = 4;
+    void setWidth (float);
+    bool setScale (double);     // of the display with the window; true if it is another one
+    inline float extra() { return width - thinnest; }
+    /** Part of the way to 2 pixels: what should not grow any further. */
+    inline float firm() { return juce::jmin (1.0f, extra()); }
+    inline bool bold() { return width > 1.6f; }                 // letters that serve as lines
 
     inline juce::Colour paper()  { return juce::Colour (schemes[(size_t) scheme].paper); }
     inline juce::Colour ink()    { return juce::Colour (schemes[(size_t) scheme].ink); }
@@ -27,16 +38,17 @@ namespace theme
     inline juce::Colour value()  { return juce::Colour (schemes[(size_t) scheme].value); }
     inline juce::Colour on()     { return juce::Colour (schemes[(size_t) scheme].on); }         // behind "ON"
     inline juce::Colour alert()  { return juce::Colour (schemes[(size_t) scheme].alert); }
-    inline juce::Colour dim()   { return ink().withAlpha (bold ? 0.78f : 0.62f); }     // secondary text
-    inline juce::Colour faint() { return ink().withAlpha (bold ? 0.45f : 0.28f); }     // rules, grid, empty cells
+    inline juce::Colour dim()   { return ink().withAlpha ((isLight (scheme) ? 0.74f : 0.62f) + (isLight (scheme) ? 0.08f : 0.16f) * firm()); }     // secondary text
+    inline juce::Colour faint() { return ink().withAlpha (0.28f + 0.17f * firm()); }     // rules, grid, empty cells
 
     /** Cables without signal: never brighter than those with signal. */
-    inline juce::Colour idle()   { return scheme <= blackOnWhite ? dim() : signal().withAlpha (bold ? 0.6f : 0.5f); }
+    inline juce::Colour idle()   { return scheme <= blackOnWhite ? dim() : signal().withAlpha (0.5f + 0.1f * firm()); }
 
     constexpr float radius = 4.0f;
     constexpr float fontSize = 12.0f;
-    inline int rule() { return bold ? 2 : 1; }                  // thickness of lines
-    inline float iconSize() { return bold ? 17.0f : fontSize; } // of arrows, crosses and dots
+    float rule();                                               // thickness of frames: whole pixels of the display
+    inline float iconSize() { return juce::jmin (21.0f, fontSize + 5 * extra()); }      // of arrows, crosses and dots
+    inline float cable() { return 1.4f + 1.2f * extra(); }
 
     juce::Font font (float size = fontSize, bool bold = false);
     float cell (float size = fontSize);     // width of one character
@@ -48,6 +60,7 @@ namespace theme
     juce::String shorten (const juce::String&, int maxCharacters);
     void icon (juce::Graphics&, const juce::String&, juce::Rectangle<float>);       // one character, centred
     void frame (juce::Graphics&, juce::Rectangle<int>, bool strong = false);
+    inline void fill (juce::Graphics& g, float x, float y, float w, float h) { g.fillRect (x, y, w, h); }
 
     juce::String utf (const char*);
 }
@@ -93,7 +106,8 @@ public:
 class ParamSlider final : public juce::Slider
 {
 public:
-    explicit ParamSlider (Param&);
+    /** Without a label, the track begins at the left. */
+    explicit ParamSlider (Param&, bool withLabel = true);
     void paint (juce::Graphics&) override;
     void refresh();
     juce::Rectangle<int> track() const;
@@ -104,10 +118,11 @@ private:
     void startedDragging() override { dragging = true; changed = false; }
     void stoppedDragging() override;
 
-    Param& param;
     bool dragging = false, changed = false;
     juce::uint32 lastKey = 0;
-    static constexpr int labelCells = 10, valueCells = 9;
+    const int labelCells;
+    Param& param;
+    static constexpr int valueCells = 9;
 };
 
 /** `out ████████████▌·········│···  -12` */

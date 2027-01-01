@@ -33,6 +33,7 @@ void Engine::prepare (double newRate, int newBlock, int ins, int outs)
     blockSize = juce::jlimit (1, kMaxBlock, newBlock);
     mainIns = ins;
     mainOuts = outs;
+    graph.releaseResources();       // otherwise, blocks don't notice that the sound was interrupted
     prepareGraph();
 }
 
@@ -241,7 +242,7 @@ std::vector<std::pair<String, String>> Engine::builtInKinds()
     return { { "input", "Input" }, { "output", "Output" }, { "nam", "NAM" }, { "cab", "Cab IR" },
              { "gate", "Noise gate" }, { "split", "Split" }, { "mix2", "Mix 2" }, { "mix4", "Mix 4" },
              { "switchin", "Input switch" }, { "switchout", "Output switch" },
-             { "board", "Pedalboard" }, { "recorder", "Recorder" } };
+             { "board", "Pedalboard" }, { "looper", "Looper" }, { "recorder", "Recorder" }, { "spectrum", "Spectrum" } };
 }
 
 std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
@@ -255,6 +256,8 @@ std::unique_ptr<RigProcessor> Engine::createBuiltIn (const String& kind)
     if (kind == "mix2")    return std::make_unique<MixProcessor> (2);
     if (kind == "mix4")    return std::make_unique<MixProcessor> (4);
     if (kind == "board")   return std::make_unique<BoardProcessor>();
+    if (kind == "looper")  return std::make_unique<LooperProcessor>();
+    if (kind == "spectrum") return std::make_unique<SpectrumProcessor>();
     if (kind == "recorder") return std::make_unique<RecorderProcessor>();
     if (kind == "switchin" || kind == "switchout")
         return std::make_unique<SwitchProcessor> (kind == "switchin");
@@ -322,6 +325,11 @@ void Engine::remove (NodeID id, bool joinNeighbours)
         takes.erase (id.uid);
         if (const auto take = recorder->unsavedTake(); take.file != juce::File())
             takes[id.uid] = take;
+    }
+    if (auto* looper = dynamic_cast<LooperProcessor*> (get (id)); looper != nullptr && looper->hasLoops())
+    {
+        loops[id.uid] = looper->getLoops();
+        unsettled.insert (id.uid);
     }
     boards.erase (id.uid);
     for (auto& [uid, pedals] : boards)
@@ -502,7 +510,7 @@ bool Engine::leadsTo (NodeID from, NodeID to) const
 //==============================================================================
 bool Engine::canBePedal (const RigProcessor& p)
 {
-    return p.numInPorts == 1 && p.numOutPorts == 1 && p.kind != "board" && p.kind != "recorder";
+    return p.numInPorts == 1 && p.numOutPorts == 1 && p.kind != "board" && p.kind != "recorder" && p.kind != "spectrum";
 }
 
 std::vector<NodeID> Engine::getPedals (NodeID board) const
@@ -670,6 +678,18 @@ void Engine::updateRouting()
         }
     }
 
+    for (auto id : getNodes())
+        if (auto* looper = dynamic_cast<LooperProcessor*> (get (id)))
+        {
+            int ins = 0, outs = 0;
+            for (auto& c : cables)
+            {
+                ins |= c.dst == id ? 1 << c.dstPort : 0;
+                outs |= c.src == id ? 1 << c.srcPort : 0;
+            }
+            looper->setConnected (ins, outs);
+        }
+
     for (auto& c : graph.getConnections())
         if (std::find (wanted.begin(), wanted.end(), c) == wanted.end())
             graph.removeConnection (c, UK::none);
@@ -682,7 +702,7 @@ void Engine::updateRouting()
 ValueTree Engine::snapshot (const std::function<bool (NodeID)>& heavy) const
 {
     ValueTree rig (ids::rig);
-    rig.setProperty (ids::version, 3, nullptr);      // 2: boards have a large switch for each pedal; 3: ports are in the middle
+    rig.setProperty (ids::version, 4, nullptr);      // 2: boards have a large switch for each pedal; 3: ports are in the middle; 4: recorders have a list
     rig.setProperty (ids::bpm, bpm.load(), nullptr);
 
     for (auto id : getNodes())
@@ -770,6 +790,13 @@ void Engine::restore (ValueTree rig, bool withPlugins)
             if (const auto take = takes.find (uid); take != takes.end())
                 if (auto* recorder = dynamic_cast<RecorderProcessor*> (get (id)))
                     recorder->setTake (take->second);
+            if (const auto kept = loops.find (uid); kept != loops.end())
+            {
+                settleLoops();
+                if (auto* looper = dynamic_cast<LooperProcessor*> (get (id)))
+                    looper->setLoops (kept->second);
+                loops.erase (kept);
+            }
         }
         setCollapsed (id, t[ids::collapsed]);
         setVertical (id, t[ids::vertical]);
@@ -875,6 +902,47 @@ void Engine::beginEdit (NodeID aboutToBeRemoved)
     if (undoStack.size() > maxUndo)
         undoStack.erase (undoStack.begin());
     redoStack.clear();
+    forgetLoops();
+}
+
+/** Loops of removed blocks, once the audio thread has nothing to do with them any more. */
+void Engine::settleLoops()
+{
+    if (unsettled.empty())
+        return;
+    {
+        const juce::ScopedLock sl (processLock);        // the block that was being played is over, the next one is without them
+    }
+    for (auto uid : unsettled)
+        if (const auto l = loops.find (uid); l != loops.end())
+            LooperProcessor::settle (*l->second);
+    unsettled.clear();
+}
+
+/** Loops take much memory: those that no undo can bring back must go. */
+void Engine::forgetLoops()
+{
+    settleLoops();
+    std::erase_if (loops, [this] (auto& item)
+    {
+        if (LooperProcessor::hasUnsaved (*item.second))
+            return false;           // asked about when the program ends
+        for (auto* stack : { &undoStack, &redoStack })
+            for (auto& rig : *stack)
+                if (rig.getChildWithProperty (ids::id, (int) item.first).isValid())
+                    return false;
+        return true;
+    });
+}
+
+std::vector<std::shared_ptr<LooperProcessor::Loops>> Engine::unsavedLoops()
+{
+    std::vector<std::shared_ptr<LooperProcessor::Loops>> result;
+    settleLoops();
+    for (auto& [id, l] : loops)
+        if (LooperProcessor::hasUnsaved (*l))
+            result.push_back (l);
+    return result;
 }
 
 static bool containsNode (const ValueTree& rig, NodeID id)

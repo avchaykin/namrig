@@ -271,7 +271,30 @@ void NodeView::build()
         rows.push_back ({ { { saveTake, 0 }, { discard, 76 } }, {}, 4 });
         rows.push_back (one (toggle ("trim", "Trim silence at both ends")));
         rows.push_back (one (slider ("threshold")));
-        rows.push_back ({ { { recordings, 0 }, { show, 60 } }, "to", 2 });
+        rows.push_back ({ { { recordings, 0 }, { show, 60 } }, "to", 8 });
+        for (int i = 0; i < recordings::shown; ++i)
+        {
+            Recording r { &make<juce::TextButton>(), &make<juce::TextButton>(), {} };
+            r.name->getProperties().set ("left", true);
+            r.name->getProperties().set ("plain", true);
+            r.name->onClick = [this, i] { list[(size_t) i].file.startAsProcess(); };
+            r.convert->onClick = [this, i] { convert (list[(size_t) i].file); };
+            list.push_back (r);
+            rows.push_back ({ { { r.name, 0 }, { r.convert, 60 } }, {}, i + 1 == recordings::shown ? 4 : 0 });
+        }
+    }
+    else if (p->kind == "looper")
+        buildLooper();
+    else if (p->kind == "spectrum")
+    {
+        spectrum = &make<SpectrumDisplay>();
+        rows.push_back ({ { { spectrum, 0 } }, {}, 6, 286 });
+        auto &view = choice ("view"), &detail = choice ("detail");
+        view.setTooltip ("Spectrum: now. Spectrogram: the last seconds, the newest at the top");
+        detail.setTooltip ("Fast follows quick notes, fine pitch tells low notes apart");
+        rows.push_back ({ { { &view, 110 }, { &detail, 110 }, { &toggle ("freeze", "Freeze"), 0 } }, {}, 0 });
+        slider ("floor").setTooltip ("The softest sound that is shown");
+        rows.push_back ({ { { owned.getLast(), 0 } }, {}, 0 });
     }
     else if (p->kind == "board")
     {
@@ -286,11 +309,11 @@ void NodeView::build()
 
     int height = headerHeight + 18 + 8;         // info line
     for (auto& r : rows)
-        height += rowHeight + 2 + r.gap;
+        height += r.height + 2 + r.gap;
     height += rowHeight + 6;                    // meter
     height += height % 2;                       // the middle is a whole pixel
     expandedHeight = height;
-    setSize (cardWidth + overhang * 2, height);
+    setSize (cardWidthOf (p->kind) + overhang * 2, height);
 }
 
 //==============================================================================
@@ -301,7 +324,7 @@ int NodeView::cardWidthFor (const Engine& e, NodeID id)
 
     const auto pedals = e.getPedals (id);
     if (pedals.empty())
-        return cardWidth;
+        return e.get (id) != nullptr ? cardWidthOf (e.get (id)->kind) : cardWidth;
     int sum = plusSize, widest = 0;
     for (auto pedal : pedals)
     {
@@ -325,7 +348,7 @@ void NodeView::setCollapsed (bool shouldBe)
         setSize (collapsedWidth + overhang * 2,
                  headerHeight + portPitch * (isPedal() ? 0 : juce::jmax (0, juce::jmax (p->numInPorts, p->numOutPorts) - 1)));
     else if (expandedHeight > 0)        // a board is laid out by layoutPedals
-        setSize (cardWidth + overhang * 2, expandedHeight);
+        setSize (cardWidthOf (p != nullptr ? p->kind : String()) + overhang * 2, expandedHeight);
     resized();
     repaint();
 }
@@ -484,7 +507,7 @@ void NodeView::resized()
     auto area = card().reduced (margin, 0).withTrimmedTop (headerHeight + 22);
     for (auto& r : rows)
     {
-        auto line = area.removeFromTop (rowHeight);
+        auto line = area.removeFromTop (r.height);
         area.removeFromTop (2 + r.gap);
         if (r.label.isNotEmpty())
             line.removeFromLeft (r.label == "device" ? 56 : 34);
@@ -566,7 +589,7 @@ void NodeView::refresh()
     const auto previousInfo = info, previousError = error;
     String tip;
     error = p->errorText();
-    if (record == nullptr)
+    if (record == nullptr && midiButton == nullptr && spectrum == nullptr)
         info.clear();
 
     if (auto* in = dynamic_cast<InputProcessor*> (p))
@@ -659,6 +682,12 @@ void NodeView::refresh()
         info = "silences hum between notes";
     else if (record != nullptr)
         refreshRecorder();
+    else if (midiButton != nullptr)
+        refreshLooper();
+    else if (spectrum != nullptr)
+        for (auto* c : owned)
+            if (auto* box = dynamic_cast<juce::ComboBox*> (c))
+                box->setSelectedItemIndex ((int) p->param (box->getProperties()["param"].toString())->get(), juce::dontSendNotification);
 
     if (collapsed)      // some of the lines above show controls
         for (auto* c : getChildren())
@@ -684,12 +713,22 @@ void NodeView::updateMeters()
     meter.update (peak);
     if (record != nullptr)
         refreshRecorder();
+    else if (midiButton != nullptr)
+        refreshLooper();
+    else if (spectrum != nullptr && ! collapsed)
+        refreshSpectrum();
 
     if (auto* out = dynamic_cast<OutputProcessor*> (p))
     {
         limitFrames = out->limiting.exchange (false) ? 20 : juce::jmax (0, limitFrames - 1);
         meter.setLabel (limitFrames > 0 ? "LIM" : "out");
     }
+}
+
+static String minutes (double seconds)
+{
+    const auto s = juce::roundToInt (seconds);
+    return String (s / 60) + ":" + String (s % 60).paddedLeft ('0', 2);
 }
 
 void NodeView::refreshRecorder()
@@ -713,6 +752,247 @@ void NodeView::refreshRecorder()
         setTooltip (error);
         repaint();
     }
+
+    if (++listPoll % 15 == 1)
+    {
+        recordings::refresh();
+        if (const auto message = recordings::takeMessage(); message.isNotEmpty())
+            app.say (message);
+    }
+    const auto& items = recordings::latest();
+    for (size_t i = 0; i < list.size(); ++i)
+    {
+        auto& row = list[i];
+        const bool used = i < items.size();
+        if (listGeneration != recordings::generation())
+        {
+            row.file = used ? items[i].file : juce::File();
+            row.name->setButtonText (used ? theme::shorten (items[i].name, 21) + " " + minutes (items[i].seconds) : i == 0 ? "no recordings yet" : "");
+            row.name->setTooltip (used ? "Open " + row.file.getFileName() : String());
+        }
+        row.name->setEnabled (used);
+        row.convert->setVisible (used && ! collapsed);
+        if (! used)
+            continue;
+        const bool isMp3 = items[i].isMp3, mine = row.file == r->lastFile() && r->isSaving();
+        const auto progress = recordings::progress (row.file);
+        row.convert->setButtonText (isMp3 ? "show" : progress >= 0 ? String (juce::roundToInt (progress * 100)) + "%" : "to mp3");
+        row.convert->setTitle (isMp3 ? "Show file" : "Convert to MP3");
+        row.convert->setTooltip (isMp3 ? "Show the MP3 in its folder" : "Makes an MP3 with the description of the rig. The WAV goes to the trash");
+        row.convert->setEnabled (! mine && progress < 0);
+    }
+    listGeneration = recordings::generation();
+}
+
+/** From the list: the MP3 is shown, a WAV becomes one. */
+void NodeView::convert (const juce::File& file)
+{
+    auto* r = dynamic_cast<RecorderProcessor*> (proc());
+    if (r == nullptr)
+        return;
+    if (file.hasFileExtension ("mp3"))
+        file.revealToUser();
+    else if (file == r->lastFile())
+        r->save();
+    else
+        recordings::convert (file, r->param ("trim")->on(), juce::Decibels::decibelsToGain (r->param ("threshold")->get()));
+    refreshRecorder();
+}
+
+//==============================================================================
+void NodeView::refreshSpectrum()
+{
+    auto* p = dynamic_cast<SpectrumProcessor*> (proc());
+    if (p == nullptr)
+        return;
+    spectrum->update (*p);
+    if (const auto now = spectrum->caption(); now != info)
+    {
+        info = now;
+        repaint (card().withY (headerHeight + 2).withHeight (20));
+    }
+}
+
+void NodeView::buildLooper()
+{
+    using L = LooperProcessor;
+    const auto button = [this] (int action, const char* name)
+    {
+        auto& b = make<juce::TextButton>();
+        b.setTitle (name);
+        b.onClick = [this, action]
+        {
+            auto* looper = dynamic_cast<L*> (proc());
+            if (looper == nullptr)
+                return;
+            if (! assigning)
+                looper->press (action);
+            else if (looper->learns() == action)        // again: no MIDI for this button
+            {
+                looper->learn (-1);
+                looper->setKey (action, -1);
+            }
+            else
+                looper->learn (action);
+            refreshLooper();
+        };
+        b.onStateChange = [] {};
+        loopButtons.push_back (&b);
+        return &b;
+    };
+
+    for (int i = 0; i < L::tracks; ++i)
+    {
+        const String n (i + 1);
+        loops.push_back (&make<LoopDisplay> (i));
+        rows.push_back ({ { { loops.back(), 0 } }, {}, 1, 30 });
+        auto* record = button (L::actionOf (i, L::record), "Record loop");
+        auto* play = button (L::actionOf (i, L::play), "Play loop");
+        auto* clear = button (L::actionOf (i, L::clear), "Clear loop");
+        auto& mode = make<juce::TextButton>();
+        mode.setTitle ("Overdub or overwrite");
+        mode.onClick = [this, n]
+        {
+            if (auto* p = proc())
+            {
+                app.engine.beginEdit();
+                auto& value = p->param ("mode" + n)->value;
+                value = value > 0.5f ? 0.0f : 1.0f;
+                refreshLooper();
+                canvas.edited();
+            }
+        };
+        loopModes.push_back (&mode);
+        rows.push_back ({ { { record, 0 }, { play, 0 }, { clear, 0 }, { &mode, 84 } }, {}, 0 });
+        rows.push_back ({ { { &slider (("level" + n).toRawUTF8()), 0 } }, {}, 8 });
+    }
+
+    auto& snap = choice ("snap");
+    snap.setTooltip ("Recordings begin and end at the closest beat: what was played after it is cut off.\nThe first recording starts at once, unless the click is on");
+    size = &snap;
+    auto& input = toggle ("thru", "Hear input");
+    input.setTooltip ("Passes the input on, as when nothing is recorded.\nSwitch it off if your guitar also reaches the output another way");
+    auto& click = slider ("click");
+    click.setTooltip ("A click on every beat, as loud as this. It leaves through port C, or with loop 1 if nothing is connected there");
+    rows.push_back ({ { { &snap, 110 }, { &input, 0 } }, "snap", 2 });
+    rows.push_back ({ { { &click, 0 } }, {}, 4 });
+    auto* all = button (L::stopAll, "Stop or play all loops");
+    auto& save = make<juce::TextButton> ("save wav");
+    save.setTooltip ("Saves the loops in the folder for recordings. Otherwise they are gone when NamRig is closed");
+    save.onClick = [this] { saveLoops(); };
+    midiButton = &make<juce::TextButton> ("midi");
+    midiButton->setTitle ("MIDI control");
+    midiButton->setTooltip ("Choose which pedals of a MIDI device press these buttons");
+    midiButton->onClick = [this]
+    {
+        assigning = ! assigning;
+        if (auto* looper = dynamic_cast<L*> (proc()))
+            looper->learn (-1);
+        refreshLooper();
+    };
+    rows.push_back ({ { { all, 0 }, { &save, 0 }, { midiButton, 60 } }, {}, 2 });
+}
+
+void NodeView::refreshLooper()
+{
+    using L = LooperProcessor;
+    auto* p = dynamic_cast<L*> (proc());
+    if (p == nullptr)
+        return;
+    size->setSelectedItemIndex ((int) p->param ("snap")->get(), juce::dontSendNotification);
+
+    bool anySounds = false;
+    juce::String keys;
+    for (int i = 0; i < L::tracks; ++i)
+    {
+        if (! collapsed)
+            loops[(size_t) i]->update (*p);
+        const auto state = p->show (i).state;
+        const bool replaces = p->param ("mode" + String (i + 1))->on();
+        const bool records = state == L::State::recording || state == L::State::waiting || state == L::State::dubbing;
+        const bool sounds = records || state == L::State::playing || state == L::State::closing;
+        anySounds = anySounds || sounds;
+        loopModes[(size_t) i]->setButtonText (replaces ? "overwrite" : "overdub");
+        loopModes[(size_t) i]->setTooltip (replaces ? "Recording over this loop replaces it. Click to add to it instead"
+                                                    : "Recording over this loop adds to it. Click to replace it instead");
+        const auto set = [&] (L::Action a, const char* text, const char* tip, bool on, bool enabled)
+        {
+            auto& b = *loopButtons[(size_t) L::actionOf (i, a)];
+            if (! assigning)
+            {
+                b.setButtonText (text);
+                b.setToggleState (on, juce::dontSendNotification);
+            }
+            b.setTooltip (tip);
+            b.setEnabled (assigning || enabled);
+        };
+        const bool empty = state == L::State::empty;
+        set (L::record, records ? "end" : empty ? "rec" : replaces ? "over" : "dub",
+             records ? "Ends the recording, and the loop goes on playing" : empty ? "Records a loop" : replaces ? "Records over the loop, in place of it" : "Records another layer", records, true);
+        set (L::play, sounds && ! records ? "stop" : records ? "stop" : "play", sounds ? "Stops this loop" : "Plays this loop", false, ! empty);
+        set (L::clear, "clear", "Empties this loop", false, ! empty);
+    }
+    auto& all = *loopButtons[(size_t) L::stopAll];
+    if (! assigning)
+    {
+        all.setButtonText (anySounds ? "stop all" : "play all");
+        all.setToggleState (false, juce::dontSendNotification);
+    }
+    all.setTooltip (anySounds ? "Stops all loops" : "Plays all loops");
+    all.setEnabled (assigning || p->hasLoops());
+
+    for (int i = 0; i < L::numActions; ++i)
+    {
+        const auto name = MidiFeed::nameOf (p->keyFor (i));
+        keys << name << " ";
+        if (assigning)
+        {
+            auto& b = *loopButtons[(size_t) i];
+            b.setButtonText (p->learns() == i ? "?" : name.isEmpty() ? "-" : name);
+            b.setToggleState (p->learns() == i, juce::dontSendNotification);
+        }
+        else if (name.isNotEmpty())
+            loopButtons[(size_t) i]->setTooltip (loopButtons[(size_t) i]->getTooltip() + " (MIDI " + name + ")");
+    }
+    midiButton->setToggleState (assigning, juce::dontSendNotification);
+    if (keys != midiKeys)
+    {
+        if (midiKeys.isNotEmpty() && assigning)
+            canvas.edited();
+        midiKeys = keys;
+    }
+
+    String now;
+    if (assigning)
+    {
+        const auto devices = app.midiDevices ? app.midiDevices() : juce::StringArray();
+        now = devices.isEmpty() ? "no MIDI device is connected" : p->learns() >= 0 ? "now press a pedal, pad or key" : "click a button to assign it";
+    }
+    else
+    {
+        now = "beat ";
+        for (int i = 0; i < 4; ++i)
+            now << utf (i == p->beatNow() ? "●" : "○") << " ";
+        now << " " << String (p->tempo(), 1) << " bpm";
+    }
+    if (const auto problem = p->errorText(); now != info || problem != error)
+    {
+        info = now;
+        error = problem;
+        setTooltip (error);
+        repaint (card().withHeight (headerHeight + 22));
+    }
+}
+
+void NodeView::saveLoops()
+{
+    auto* p = dynamic_cast<LooperProcessor*> (proc());
+    if (p == nullptr)
+        return;
+    juce::Array<juce::File> written;
+    const auto problem = p->saveLoops (RecorderProcessor::folder, describeRig (app.engine, id), written);
+    recordings::refresh (true);
+    app.say (problem.isNotEmpty() ? (written.isEmpty() ? problem : problem + ". The others are saved") : "Saved " + String (written.size()) + (written.size() == 1 ? " loop" : " loops") + " in " + RecorderProcessor::folder.getFileName());
 }
 
 void NodeView::chooseRecordings()
@@ -806,6 +1086,8 @@ String NodeView::portLabel (bool input, int port) const
         return port == 0 ? "LR" : port == 1 ? "L" : "R";
     if (p->kind == "split")
         return port == 0 ? "A" : "B";
+    if (p->kind == "looper" && port == LooperProcessor::clickPort)
+        return "C";
     if (dynamic_cast<const SwitchProcessor*> (p) != nullptr)
     {
         const auto keys = app.engine.switchKeys (id);
@@ -885,12 +1167,12 @@ void NodeView::paint (juce::Graphics& g)
         }
 
         g.setColour (selected ? theme::paper() : theme::title());
-        const auto beside = theme::bold && ! isPedal() ? 2.0f : 0.0f;       // the ports are larger
+        const auto beside = ! isPedal() ? 2.0f * theme::extra() : 0.0f;       // the ports are larger
         const auto name = p->kind == "nam" ? String ("NAM") : p->kind == "cab" ? String ("CAB") : p->displayName().toUpperCase();
         theme::text (g, theme::shorten (name, isPedal() ? 19 : 27), (float) c.getX() + margin + beside, header, theme::fontSize, true);
 
         g.setColour (selected ? theme::select() : theme::line());
-        g.fillRect (c.getX(), headerHeight, c.getWidth(), theme::rule());
+        theme::fill (g, (float) c.getX(), (float) headerHeight, (float) c.getWidth(), theme::rule());
         theme::frame (g, c, selected);
 
         const auto line = c.reduced (margin, 0).withY (headerHeight + 3).withHeight (18);
@@ -912,7 +1194,7 @@ void NodeView::paint (juce::Graphics& g)
         {
             // From the port up to the first "+", down the column, and back up to the other port.
             const auto first = plus[0]->getBounds().getCentre(), last = plus[(int) pedals.size()]->getBounds().getCentre();
-            const auto middle = getHeight() / 2, in = c.getX() + 3, out = c.getRight() - 3 - theme::rule(), w = theme::rule();
+            const auto middle = getHeight() / 2, w = juce::roundToInt (theme::rule()), in = c.getX() + 3, out = c.getRight() - 3 - w;
             g.fillRect (c.getX(), middle, 3, w);
             g.fillRect (in, first.y, w, middle - first.y + w);
             g.fillRect (in, first.y, first.x - in, w);
@@ -922,7 +1204,7 @@ void NodeView::paint (juce::Graphics& g)
             g.fillRect (out, middle, 3 + w, w);
         }
         else
-            g.fillRect (c.getX(), plus[0]->getBounds().getCentreY(), c.getWidth(), theme::rule());
+            theme::fill (g, (float) c.getX(), (float) plus[0]->getBounds().getCentreY(), (float) c.getWidth(), theme::rule());
         g.setColour (theme::paper());
         for (auto* b : plus)
             if (b->isVisible())
@@ -941,14 +1223,14 @@ void NodeView::paintOverChildren (juce::Graphics& g)
         {
             const auto at = juce::Point<int> (input ? overhang : getWidth() - overhang, portOffset (input, i)).toFloat();
             const bool hover = hoverPort == i && hoverIsInput == input;
-            const auto size = (float) portRadius + (! theme::bold ? 0.0f : collapsed ? 1.0f : 2.0f);      // collapsed, they are close together
+            const auto size = (float) portRadius + (collapsed ? theme::firm() : juce::jmin (2.5f, 2 * theme::extra()));      // collapsed, they are close together
             const auto r = size + (hover ? 2.0f : 0.0f);
             const auto dot = Rectangle<float> (r * 2, r * 2).withCentre (at);
             const bool used = canvas.isPortUsed (id, input, i);
             g.setColour (used || hover ? theme::signal() : theme::paper());
             g.fillEllipse (dot);
             g.setColour (used || hover ? theme::signal() : theme::line());
-            g.drawEllipse (dot, (float) theme::rule());
+            g.drawEllipse (dot, juce::jmin (3.0f, theme::rule()));
 
             if (const auto label = collapsed ? String() : portLabel (input, i); label.length() == 1)
             {

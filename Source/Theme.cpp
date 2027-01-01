@@ -10,16 +10,35 @@ namespace theme
 {
     //                          paper       ink         line        select      title       signal      value       on          alert
     const std::vector<Scheme> schemes {
-        { "white on black", 0xff000000, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff },
-        { "black on white", 0xffffffff, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000 },
-        { "monokai",        0xff272822, 0xfff8f8f2, 0xff8f8a75, 0xff66d9ef, 0xfff9447f, 0xffa6e22e, 0xffae81ff, 0xffa6e22e, 0xfffd971f },
-        { "twilight",       0xff141414, 0xfff7f7f7, 0xff6f6a70, 0xfff9ee98, 0xffcda869, 0xff8f9d6a, 0xff8b9dbd, 0xff8f9d6a, 0xffcf6a4c },
-        { "dracula",        0xff282a36, 0xfff8f8f2, 0xff7385ba, 0xffbd93f9, 0xffff79c6, 0xff50fa7b, 0xff8be9fd, 0xff50fa7b, 0xffffb86c },
-        { "nord",           0xff2e3440, 0xffeceff4, 0xff7b88a1, 0xff88c0d0, 0xff8fb0d2, 0xffa3be8c, 0xffebcb8b, 0xffa3be8c, 0xffe0977f },
-        { "gruvbox",        0xff282828, 0xffebdbb2, 0xff928374, 0xfffabd2f, 0xfffe8019, 0xffb8bb26, 0xff83a598, 0xffb8bb26, 0xffff6a55 },
+        { "white on black",  0xff000000, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff },
+        { "black on white",  0xffffffff, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000 },
+        { "monokai",         0xff272822, 0xfff8f8f2, 0xff8f8a75, 0xff66d9ef, 0xfff9447f, 0xffa6e22e, 0xffae81ff, 0xffa6e22e, 0xfffd971f },
+        { "monokai light",   0xfffafaf5, 0xff272822, 0xff8a8570, 0xff19788c, 0xffc7124f, 0xff527300, 0xff7340c9, 0xff527300, 0xffb04f00 },
+        { "twilight",        0xff141414, 0xfff7f7f7, 0xff6f6a70, 0xfff9ee98, 0xffcda869, 0xff8f9d6a, 0xff8b9dbd, 0xff8f9d6a, 0xffcf6a4c },
+        { "twilight light",  0xfff7f5f0, 0xff1e1e1e, 0xff8a848b, 0xff7d6200, 0xff8a5a10, 0xff51662f, 0xff45608c, 0xff51662f, 0xffa8432a },
+        { "dracula",         0xff282a36, 0xfff8f8f2, 0xff7385ba, 0xffbd93f9, 0xffff79c6, 0xff50fa7b, 0xff8be9fd, 0xff50fa7b, 0xffffb86c },
+        { "dracula light",   0xfffffbeb, 0xff1f1f1f, 0xff857e60, 0xff644ac9, 0xffa3144d, 0xff14710a, 0xff036a96, 0xff14710a, 0xffa34d14 },
+        { "nord",            0xff2e3440, 0xffeceff4, 0xff7b88a1, 0xff88c0d0, 0xff8fb0d2, 0xffa3be8c, 0xffebcb8b, 0xffa3be8c, 0xffe0977f },
+        { "nord light",      0xffeceff4, 0xff2e3440, 0xff76839c, 0xff2f6690, 0xff46648f, 0xff44702e, 0xff855c00, 0xff44702e, 0xffac4a26 },
+        { "gruvbox",         0xff282828, 0xffebdbb2, 0xff928374, 0xfffabd2f, 0xfffe8019, 0xffb8bb26, 0xff83a598, 0xffb8bb26, 0xffff6a55 },
+        { "gruvbox light",   0xfffbf1c7, 0xff3c3836, 0xff8f8273, 0xff8a5300, 0xffaf3a03, 0xff6a6500, 0xff076678, 0xff6a6500, 0xff9d0006 },
     };
     int scheme = whiteOnBlack;
-    bool bold = false;
+    float width = 1;
+    static float pixel = 1;     // of the display
+
+    void setWidth (float w)
+    {
+        width = juce::jlimit (thinnest, thickest, w);
+    }
+
+    bool setScale (double scale)
+    {
+        const auto next = (float) (1 / juce::jlimit (1.0, 4.0, scale));
+        return std::abs (std::exchange (pixel, next) - next) > 0.01f;
+    }
+
+    float rule() { return juce::jmax (1.0f, std::round (width / pixel) * pixel); }
 
     static juce::Typeface::Ptr face (bool bold)
     {
@@ -63,7 +82,7 @@ namespace theme
 
     void frame (Graphics& g, Rectangle<int> r, bool strong)
     {
-        const auto line = (float) (rule() + (strong ? 1 : 0));
+        const auto line = rule() + (strong ? 1.0f : 0.0f);
         g.drawRoundedRectangle (r.toFloat().reduced (line / 2), radius, line);
     }
 
@@ -71,7 +90,7 @@ namespace theme
     {
         const auto size = iconSize();
         juce::GlyphArrangement glyphs;
-        glyphs.addLineOfText (font (size, bold), s, area.getCentreX() - cell (size) / 2, area.getCentreY() + size * 0.355f);
+        glyphs.addLineOfText (font (size, bold()), s, area.getCentreX() - cell (size) / 2, area.getCentreY() + size * 0.355f);
         glyphs.draw (g);
     }
 }
@@ -141,7 +160,7 @@ void ThemeLook::drawButtonText (Graphics& g, juce::TextButton& b, bool, bool dow
     }
     if (s.length() == 1)
         return icon (g, s, b.getLocalBounds().toFloat());
-    const auto x = ((float) b.getWidth() - cell() * (float) s.length()) / 2;
+    const auto x = b.getProperties()["left"] ? 0.0f : ((float) b.getWidth() - cell() * (float) s.length()) / 2;
     const bool menu = s.endsWith (utf (" ↓"));
     text (g, menu ? s.dropLastCharacters (1) : s, x, b.getLocalBounds());
     if (menu)
@@ -152,7 +171,7 @@ void ThemeLook::drawToggleButton (Graphics& g, juce::ToggleButton& b, bool over,
 {
     const auto colour = over || b.getToggleState() || b.hasKeyboardFocus (false) ? ink() : dim();
     g.setColour (b.getToggleState() ? theme::on() : colour);
-    text (g, b.getToggleState() ? "[x]" : "[ ]", 0, b.getLocalBounds(), fontSize, bold);
+    text (g, b.getToggleState() ? "[x]" : "[ ]", 0, b.getLocalBounds(), fontSize, bold());
     g.setColour (colour);
     text (g, b.getButtonText(), cell() * 4, b.getLocalBounds());
 }
@@ -178,7 +197,7 @@ void ThemeLook::drawMenuBarBackground (Graphics& g, int w, int h, bool, juce::Me
 {
     g.fillAll (paper());
     g.setColour (faint());
-    g.fillRect (0, h - rule(), w, rule());
+    fill (g, 0, (float) h - rule(), (float) w, rule());
 }
 
 void ThemeLook::drawMenuBarItem (Graphics& g, int w, int h, int, const String& name, bool over, bool open, bool, juce::MenuBarComponent&)
@@ -193,7 +212,7 @@ void ThemeLook::drawPopupMenuBackground (Graphics& g, int w, int h)
 {
     g.fillAll (paper());
     g.setColour (line());
-    g.drawRect (0, 0, w, h, rule());
+    g.drawRect (0.0f, 0.0f, (float) w, (float) h, rule());
 }
 
 void ThemeLook::drawPopupMenuItem (Graphics& g, const Rectangle<int>& area, bool separator, bool active, bool highlighted,
@@ -203,7 +222,7 @@ void ThemeLook::drawPopupMenuItem (Graphics& g, const Rectangle<int>& area, bool
     if (separator)
     {
         g.setColour (faint());
-        g.fillRect (area.getX() + 6, area.getCentreY(), area.getWidth() - 12, rule());
+        fill (g, (float) area.getX() + 6, (float) area.getCentreY(), (float) area.getWidth() - 12, rule());
         return;
     }
 
@@ -256,7 +275,7 @@ void ThemeLook::drawTooltip (Graphics& g, const String& s, int w, int h)
 {
     g.fillAll (paper());
     g.setColour (line());
-    g.drawRect (0, 0, w, h, rule());
+    g.drawRect (0.0f, 0.0f, (float) w, (float) h, rule());
     g.setColour (ink());
     const auto lines = juce::StringArray::fromLines (s);
     for (int i = 0; i < lines.size(); ++i)
@@ -281,7 +300,7 @@ juce::Slider::SliderLayout ThemeLook::getSliderLayout (juce::Slider& s)
 }
 
 //==============================================================================
-ParamSlider::ParamSlider (Param& p) : Slider (LinearHorizontal, NoTextBox), param (p)
+ParamSlider::ParamSlider (Param& p, bool withLabel) : Slider (LinearHorizontal, NoTextBox), labelCells (withLabel ? 10 : 0), param (p)
 {
     setTitle (p.name);
     setRange (p.min, p.max);
@@ -331,7 +350,7 @@ void ParamSlider::refresh()
 
 Rectangle<int> ParamSlider::track() const
 {
-    return getLocalBounds().withTrimmedLeft (juce::roundToInt (cell() * labelCells))
+    return getLocalBounds().withTrimmedLeft (juce::roundToInt (cell() * (float) labelCells))
                            .withTrimmedRight (juce::roundToInt (cell() * valueCells));
 }
 
@@ -344,13 +363,14 @@ void ParamSlider::paint (Graphics& g)
     const auto at = juce::jlimit (0, cells - 1, juce::roundToInt (valueToProportionOfLength (getValue()) * (cells - 1)));
 
     g.setColour (active ? ink() : dim());
-    text (g, param.name, 0, row);
+    if (labelCells > 0)
+        text (g, param.name, 0, row);
     g.setColour (signal());
-    text (g, repeat ("━", at), (float) t.getX(), row, fontSize, bold);
+    text (g, repeat ("━", at), (float) t.getX(), row, fontSize, bold());
     const auto knob = (float) t.getX() + cell() * (float) at;
     icon (g, utf ("●"), { knob, (float) row.getY(), cell(), (float) row.getHeight() });
     g.setColour (active ? dim() : faint());
-    text (g, repeat ("─", cells - at - 1), knob + cell(), row, fontSize, bold);
+    text (g, repeat ("─", cells - at - 1), knob + cell(), row, fontSize, bold());
     g.setColour (value());
     textRight (g, param.text(), (float) getWidth(), row);
 }

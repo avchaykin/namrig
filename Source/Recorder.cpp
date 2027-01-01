@@ -2,6 +2,9 @@
 
 #include <lame.h>
 
+#include <map>
+#include <set>
+
 using juce::File;
 using juce::String;
 
@@ -11,27 +14,224 @@ RecorderProcessor::RecorderProcessor() : RigProcessor ("recorder", "Recorder", 1
     addParam ("threshold", "Below", "dB", -80, -20, -50);
 }
 
-RecorderProcessor::~RecorderProcessor()
+//==============================================================================
+/** All that exist, also those of recorders. Message thread only. */
+static std::vector<Mp3Job*>& allJobs()
 {
-    stop();
-    if (isSaved())
-        take.deleteFile();
-    if (job != nullptr)
-    {
-        job->alone = true;
-        if (job->done && job->error.isEmpty())
-            job->from.deleteFile();
-        jobsLeft().push_back (std::move (job));
-    }
-}
-
-std::vector<std::unique_ptr<RecorderProcessor::Job>>& RecorderProcessor::jobsLeft()
-{
-    static std::vector<std::unique_ptr<Job>> jobs;
+    static std::vector<Mp3Job*> jobs;
     return jobs;
 }
 
-void RecorderProcessor::finishSaving() { jobsLeft().clear(); }
+Mp3Job::~Mp3Job()
+{
+    if (thread.joinable())
+        thread.join();
+    std::erase (allJobs(), this);
+}
+
+void Mp3Job::leave (int attempts)
+{
+    if (error.isNotEmpty() || after == keep || left.exchange (true))
+        return;
+    for (; attempts > 0; --attempts)
+    {
+        if (RecorderProcessor::toTrash (from))
+            return;
+        if (attempts > 1)
+            juce::Thread::sleep (300);
+    }
+    warning = "Can't move " + from.getFileName() + " to the trash. Is it open in another program?";
+}
+
+std::unique_ptr<Mp3Job> Mp3Job::start (const File& from, bool trim, float threshold, const Mp3Info& tags, After after)
+{
+    auto job = std::make_unique<Mp3Job>();
+    job->from = from;
+    job->to = from.withFileExtension ("mp3");
+    job->after = after;
+    job->thread = std::thread ([j = job.get(), trim, threshold, tags]
+    {
+        {
+            std::unique_ptr<juce::AudioFormatReader> reader (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (j->from), true));
+            if (reader == nullptr)
+                j->error = "Can't read " + j->from.getFileName();
+            else
+            {
+                auto info = tags;
+                if (info.comment.isEmpty())
+                    info.comment = reader->metadataValues[juce::WavAudioFormat::riffInfoComment];
+                juce::Range<juce::int64> part (0, reader->lengthInSamples);
+                if (trim)
+                {
+                    if (const auto loud = withoutSilence (*reader, threshold); ! loud.isEmpty())
+                        part = loud;
+                    else
+                        j->note = "only silence, so not trimmed";
+                }
+                j->error = writeMp3 (*reader, part.getStart(), part.getEnd(), j->to, info, [j] (float p) { j->progress = p; return true; });
+            }
+        }
+        j->leave (5);
+        j->done = true;
+    });
+    allJobs().push_back (job.get());
+    return job;
+}
+
+/** Jobs without a recorder: of blocks that were removed, and from the list. */
+static std::vector<std::unique_ptr<Mp3Job>>& looseJobs()
+{
+    static std::vector<std::unique_ptr<Mp3Job>> jobs;
+    return jobs;
+}
+
+RecorderProcessor::~RecorderProcessor()
+{
+    stop();
+    if (isSaved() && take.existsAsFile())
+        toTrash (take);
+    if (job != nullptr)
+    {
+        job->after = Mp3Job::trash;
+        if (job->done)
+            job->leave (1);
+        looseJobs().push_back (std::move (job));
+    }
+}
+
+void RecorderProcessor::finishSaving() { looseJobs().clear(); }
+
+//==============================================================================
+namespace recordings
+{
+    static std::vector<Item> items;
+    static std::set<File> busy;
+    static juce::Time folderTime;
+    static File lastFolder;
+    static int count = 0;
+    static String message;
+
+    const std::vector<Item>& latest() { return items; }
+    int generation() { return count; }
+    String takeMessage() { return std::exchange (message, String()); }
+
+    void setBusy (const File& f, bool is)
+    {
+        is ? (void) busy.insert (f) : (void) busy.erase (f);
+        refresh (true);
+    }
+
+    /** NamRig names its files after the time: "2027-01-01 18-30-05 loop 1" */
+    static juce::Time timeOf (const String& name)
+    {
+        const auto digits = name.substring (0, 19);
+        const String pattern ("0000-00-00 00-00-00");
+        for (int i = 0; i < pattern.length(); ++i)
+            if (pattern[i] == '0' ? ! juce::CharacterFunctions::isDigit (digits[i]) : digits[i] != pattern[i])
+                return {};
+        const auto n = [&digits] (int at, int length) { return digits.substring (at, at + length).getIntValue(); };
+        return juce::Time (n (0, 4), juce::jlimit (1, 12, n (5, 2)) - 1, juce::jlimit (1, 31, n (8, 2)), n (11, 2) % 24, n (14, 2) % 60, n (17, 2) % 60);
+    }
+
+    static double lengthOf (const File& f, bool isMp3)
+    {
+        if (isMp3)
+            return (double) f.getSize() * 8 / 256000;       // exact enough
+        const std::unique_ptr<juce::AudioFormatReader> reader (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (f), true));
+        return reader != nullptr && reader->sampleRate > 0 ? (double) reader->lengthInSamples / reader->sampleRate : 0;
+    }
+
+    void refresh (bool now)
+    {
+        for (auto& j : looseJobs())
+            if (j->done && (j->error.isNotEmpty() || j->warning.isNotEmpty()))
+                message = j->error.isNotEmpty() ? j->error : j->warning;
+        now = std::erase_if (looseJobs(), [] (auto& j) { return j->done.load(); }) > 0 || now;
+
+        const auto& folder = RecorderProcessor::folder;
+        const auto changed = folder.getLastModificationTime();
+        // Times have whole seconds, so look again for a moment after a change.
+        if (! now && folder == lastFolder && changed == folderTime && juce::Time::getCurrentTime() - changed > juce::RelativeTime (3))
+            return;
+        folderTime = changed;
+        lastFolder = folder;
+
+        std::map<String, File> names;       // by name, which begins with the time
+        for (auto& f : folder.findChildFiles (File::findFiles, false, "*.wav;*.mp3"))
+            if (const auto name = f.getFileNameWithoutExtension(); timeOf (name) != juce::Time() && busy.count (f) == 0)
+                if (auto& known = names[name]; known == File() || f.hasFileExtension ("mp3"))
+                    known = f;
+
+        std::vector<Item> next;
+        for (auto i = names.rbegin(); i != names.rend() && (int) next.size() < shown; ++i)
+        {
+            Item item;
+            item.file = i->second;
+            item.isMp3 = item.file.hasFileExtension ("mp3");
+            item.name = i->first.substring (5, 11) + i->first.substring (11, 19).replaceCharacter ('-', ':') + i->first.substring (19);
+            const auto old = std::find_if (items.begin(), items.end(), [&] (auto& o) { return o.file == item.file; });
+            item.size = item.file.getSize();
+            item.changed = item.file.getLastModificationTime();
+            item.seconds = old != items.end() && old->seconds > 0 && old->size == item.size && old->changed == item.changed ? old->seconds : lengthOf (item.file, item.isMp3);
+            next.push_back (item);
+        }
+        const auto same = [] (const Item& a, const Item& b) { return a.file == b.file && a.size == b.size && juce::approximatelyEqual (a.seconds, b.seconds); };
+        if (! std::equal (next.begin(), next.end(), items.begin(), items.end(), same))
+        {
+            items = std::move (next);
+            ++count;
+        }
+    }
+
+    void convert (const File& wav, bool trim, float threshold)
+    {
+        if (progress (wav) >= 0 || ! wav.existsAsFile())
+            return;
+        const auto name = wav.getFileNameWithoutExtension();
+        looseJobs().push_back (Mp3Job::start (wav, trim, threshold, { name, {}, timeOf (name) }, Mp3Job::trash));
+    }
+
+    float progress (const File& f)
+    {
+        for (auto* j : allJobs())
+            if (j->from == f && ! j->done)
+                return j->progress;
+        return -1;
+    }
+}
+
+/** Adds a second description, which replaces the one from the start of the recording. */
+static void addDescription (const File& wav, const String& text)
+{
+    juce::MemoryOutputStream chunk;
+    const auto length = (int) text.getNumBytesAsUTF8() + 1;
+    chunk.write ("LIST", 4);
+    chunk.writeInt (4 + 2 * (8 + length + length % 2));
+    chunk.write ("INFO", 4);
+    for (auto* id : { juce::WavAudioFormat::riffInfoComment, juce::WavAudioFormat::riffInfoComment2 })     // of JUCE, and of everyone else
+    {
+        chunk.write (id, 4);
+        chunk.writeInt (length);
+        chunk.write (text.toRawUTF8(), (size_t) length);
+        if (length % 2 != 0)
+            chunk.writeByte (0);
+    }
+
+    const auto end = wav.getSize();
+    int size = 0;
+    {
+        juce::FileInputStream in (wav);
+        char id[4] {};
+        if (! in.openedOk() || in.read (id, 4) != 4 || std::memcmp (id, "RIFF", 4) != 0)
+            return;             // larger than 4 GB: the first description stays
+        size = in.readInt();
+    }
+    if (end % 2 != 0 || (juce::int64) (juce::uint32) size + 8 != end || end + (juce::int64) chunk.getDataSize() > 0xffffffffLL)
+        return;
+    juce::FileOutputStream out (wav);
+    if (out.openedOk() && out.setPosition (end) && out.write (chunk.getData(), chunk.getDataSize()) && out.setPosition (4))
+        out.writeInt (size + (int) chunk.getDataSize());
+}
 
 /** A file that tells when it can't be written. */
 struct WatchedFile final : public juce::FileOutputStream
@@ -83,8 +283,8 @@ bool RecorderProcessor::start (const String& rig)
         return false;
     error.clear();
     note.clear();
-    if (isSaved())
-        take.deleteFile();      // an unsaved one stays in the folder
+    if (isSaved() && take.existsAsFile())
+        toTrash (take);         // an unsaved one stays in the folder
     take = saved = File();
 
     started = juce::Time::getCurrentTime();
@@ -104,7 +304,7 @@ bool RecorderProcessor::start (const String& rig)
         writer = juce::WavAudioFormat().createWriterFor (stream, juce::AudioFormatWriterOptions()
                      .withSampleRate (takeRate).withNumChannels (2).withBitsPerSample (32)
                      .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint)
-                     .withMetadataValues ({ { juce::WavAudioFormat::riffInfoComment, rig } }));
+                     .withMetadataValues ({ { juce::WavAudioFormat::riffInfoComment, rig }, { juce::WavAudioFormat::riffInfoComment2, rig } }));
     if (writer == nullptr)
     {
         error = "Can't write to " + folder.getFullPathName();
@@ -112,6 +312,7 @@ bool RecorderProcessor::start (const String& rig)
     }
 
     take = file;
+    recordings::setBusy (file, true);
     rigAtStart = description = rig;
     written = 0;
     lost = rateChanged = false;
@@ -133,7 +334,11 @@ void RecorderProcessor::stop (const String& rig)
     disk.stopThread (2000);
 
     if (rig.isNotEmpty() && rig != rigAtStart)
+    {
         description = rigAtStart + "\n\nChanged while recording. At the end:\n" + rig;
+        if (! diskFailed)
+            addDescription (take, description);
+    }
     if (diskFailed)
     {
         // Only what really is in the file counts.
@@ -143,6 +348,7 @@ void RecorderProcessor::stop (const String& rig)
     }
     else if (lost)
         error = "Some sound is missing: the disk was too slow";
+    const auto file = take;
     if (written == 0)
     {
         take.deleteFile();
@@ -150,6 +356,7 @@ void RecorderProcessor::stop (const String& rig)
         if (! diskFailed)
             error = "Nothing recorded: no audio is running";
     }
+    recordings::setBusy (file, false);
 }
 
 double RecorderProcessor::seconds() const { return (double) written.load() / takeRate; }
@@ -158,9 +365,7 @@ void RecorderProcessor::discard()
 {
     if (! hasTake() || isSaving())
         return;
-    if (isSaved())
-        take.deleteFile();      // the MP3 stays
-    else if (! take.moveToTrash())
+    if (! toTrash (take))       // the MP3 stays
     {
         error = "Can't delete " + take.getFileName();
         return;
@@ -168,6 +373,7 @@ void RecorderProcessor::discard()
     take = saved = File();
     error.clear();
     note.clear();
+    recordings::refresh (true);
 }
 
 RecorderProcessor::Take RecorderProcessor::unsavedTake() const
@@ -197,41 +403,23 @@ void RecorderProcessor::save()
     note.clear();
     saved = File();             // the WAV is needed again until this is done
 
-    job = std::make_unique<Job>();
-    job->from = take;
-    job->to = take.withFileExtension ("mp3");
-    const bool trim = param ("trim")->on();
-    const auto threshold = juce::Decibels::decibelsToGain (param ("threshold")->get());
-    const Mp3Info tags { take.getFileNameWithoutExtension(), description, started };
-    job->thread = std::thread ([j = job.get(), trim, threshold, tags]
-    {
-        {
-            std::unique_ptr<juce::AudioFormatReader> reader (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (j->from), true));
-            if (reader == nullptr)
-                j->error = "Can't read " + j->from.getFileName();
-            else
-            {
-                juce::Range<juce::int64> part (0, reader->lengthInSamples);
-                if (trim)
-                {
-                    if (const auto loud = withoutSilence (*reader, threshold); ! loud.isEmpty())
-                        part = loud;
-                    else
-                        j->note = "only silence, so not trimmed";
-                }
-                j->error = writeMp3 (*reader, part.getStart(), part.getEnd(), j->to, tags, [j] (float p) { j->progress = p; return true; });
-            }
-        }
-        j->done = true;
-        if (j->alone && j->error.isEmpty())
-            j->from.deleteFile();
-    });
+    job = Mp3Job::start (take, param ("trim")->on(), juce::Decibels::decibelsToGain (param ("threshold")->get()),
+                         { take.getFileNameWithoutExtension(), description, started }, Mp3Job::keep);
 }
 
 bool RecorderProcessor::tick()
 {
     bool changed = false;
-    std::erase_if (jobsLeft(), [] (auto& j) { return j->done.load(); });
+    if (listSeen != recordings::generation() && ! isRecording() && ! isSaving())
+    {
+        listSeen = recordings::generation();
+        if (take != File() && ! take.existsAsFile())      // converted by another recorder, or deleted elsewhere
+        {
+            take = saved = File();
+            note.clear();
+            changed = true;
+        }
+    }
     if (diskFailed && isRecording())
     {
         stop();
@@ -250,6 +438,7 @@ bool RecorderProcessor::tick()
         if (error.isEmpty())
             saved = job->to;
         job.reset();
+        recordings::refresh (true);
         changed = true;
     }
     return changed;
@@ -265,7 +454,7 @@ String RecorderProcessor::status() const
     if (isRecording())
         return "recording " + length();
     if (isSaving())
-        return "saving " + String (juce::roundToInt (job->progress * 100)) + "%";
+        return "saving " + String (juce::roundToInt (juce::jmax (0.0f, recordings::progress (take)) * 100)) + "%";
     if (note.isNotEmpty())
         return note;
     if (isSaved())
@@ -377,7 +566,7 @@ String writeMp3 (juce::AudioFormatReader& reader, juce::int64 start, juce::int64
     if (lame_init_params (lame.get()) < 0)
         return "Can't make an MP3 with " + String (rate) + " Hz";
 
-    juce::TemporaryFile temporary (file);
+    juce::TemporaryFile temporary (file, file.withFileExtension ("mp3.part"));     // not in the list of recordings
     {
         juce::FileOutputStream out (temporary.getFile());
         if (! out.openedOk())

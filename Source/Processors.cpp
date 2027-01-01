@@ -17,6 +17,8 @@ String Param::text() const
         return on() ? "on" : "off";
     if (unit == "dB")
         return v <= min ? String ("-inf dB") : (v > 0.04f ? "+" : "") + String (v, 1) + " dB";
+    if (unit == "px")
+        return String (v, 1) + " px";
     if (unit == "Hz")
         return v >= 1000 ? String (v / 1000, 1) + " kHz" : String (juce::roundToInt (v)) + " Hz";
     if (unit == "pan")

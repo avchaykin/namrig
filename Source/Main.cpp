@@ -39,7 +39,10 @@ public:
                         #endif
                          .getChildFile ("NamRig");
         if (const auto other = valueOf ("--data"); juce::File::isAbsolutePath (other))
+        {
             data = juce::File (other);
+            RecorderProcessor::toTrash = [] (const juce::File& f) { return f.deleteFile(); };     // tests and pictures
+        }
         else
             RecorderProcessor::folder = juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("NamRig");
         data.createDirectory();
@@ -82,7 +85,13 @@ public:
         RecorderProcessor::finishSaving();      // after the window is gone
     }
 
-    void systemRequestedQuit() override { quit(); }
+    void systemRequestedQuit() override
+    {
+        if (window != nullptr)
+            window->main().whenLoopsAreSafe ([] { quit(); });
+        else
+            quit();
+    }
 
     void anotherInstanceStarted (const juce::String&) override {}
 
@@ -120,6 +129,14 @@ private:
         bool keyPressed (const juce::KeyPress& k) override { return main().keyPressed (k) || DocumentWindow::keyPressed (k); }
         void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
     };
+
+    static void setWidth (MainComponent& m, const juce::StringArray& args)
+    {
+        if (args.contains ("--bold"))
+            m.setWidth (2);
+        if (args.contains ("--width"))
+            m.setWidth (args[args.indexOf ("--width") + 1].getFloatValue());
+    }
 
     static void chooseScheme (MainComponent& m, const juce::StringArray& args)
     {
@@ -171,12 +188,13 @@ private:
             switchRig (m.getEngine());
         if (args.contains ("--board"))
             boardRig (m);
-        if (args.contains ("--recorder"))
-        {
-            const auto nodes = m.getEngine().getNodes();
-            m.getCanvas().select (nodes[nodes.size() - 2]);
-            m.getCanvas().addItem ("block:recorder");
-        }
+        for (const juce::String kind : { "recorder", "looper", "spectrum" })
+            if (args.contains ("--" + kind))
+            {
+                const auto nodes = m.getEngine().getNodes();
+                m.getCanvas().select (nodes[1]);
+                m.getCanvas().addItem ("block:" + kind);
+            }
         if (args.contains ("--column"))
             for (auto id : m.getEngine().getNodes())
                 if (m.getEngine().get (id)->kind == "board")
@@ -188,8 +206,23 @@ private:
                 m.getEngine().setCollapsed (id, isSmall = ! isSmall);
             m.getCanvas().sync();
         }
-        if (args.contains ("--bold"))
-            m.setBold (true);
+        if (const auto folder = RecorderProcessor::folder; args.contains ("--recorder") && folder.isAChildOf (data))
+        {
+            folder.createDirectory();       // names and lengths are all that can be seen
+            for (auto& [name, seconds] : { std::pair { "2027-01-01 18-30-05", 134 }, { "2027-01-01 18-21-47", 58 }, { "2026-12-30 21-04-12", 201 }, { "2026-12-30 20-47-33", 96 }, { "2026-12-28 19-15-20", 312 } })
+                folder.getChildFile (name + juce::String (".mp3")).replaceWithData (juce::MemoryBlock ((size_t) seconds * 32000, true).getData(), (size_t) seconds * 32000);
+            for (auto* name : { "2027-01-01 18-30-05", "2027-01-01 18-21-47" })
+            {
+                const auto mp3 = folder.getChildFile (name + juce::String (".mp3"));
+                juce::AudioBuffer<float> silence (1, (int) (mp3.getSize() / 4));
+                silence.clear();
+                std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream> (mp3.withFileExtension ("wav"));
+                juce::WavAudioFormat().createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (8000).withNumChannels (1).withBitsPerSample (16))->writeFromAudioSampleBuffer (silence, 0, silence.getNumSamples());
+                mp3.deleteFile();
+            }
+            recordings::refresh (true);
+        }
+        setWidth (m, args);
         if (args.contains ("--dashes"))
             m.setSignalStyle (Canvas::Signal::dashes);
         if (args.contains ("--circles"))
@@ -236,13 +269,26 @@ private:
             e.muted = false;
             e.prepare (48000, 512, 2, 2);
             m.resized();        // shows that it isn't muted
-            juce::Timer::callAfterDelay (900, [&m, image]
+            juce::Timer::callAfterDelay (900, [&m, image, args]
             {
+                LooperProcessor* looper = nullptr;
+                for (auto id : m.getEngine().getNodes())
+                    if (auto* l = dynamic_cast<LooperProcessor*> (m.getEngine().get (id)))
+                        looper = l;
+                if (looper != nullptr)
+                    looper->param ("snap")->value = 1.0f;
+                // Three loops of different lengths, and one that is being recorded.
+                static constexpr std::pair<int, int> presses[] = { { 40, 0 }, { 228, 0 }, { 275, 1 }, { 463, 1 }, { 510, 2 }, { 604, 2 }, { 720, 3 } };
+                const bool melody = looper != nullptr || args.contains ("--spectrum");
+                const int numBlocks = melody ? 800 : 240;
                 juce::AudioBuffer<float> in (2, 512), out (2, 512);
                 constexpr double blocks = 48000 / 512.0;     // per second
-                const auto start = Canvas::now() - 240 / blocks;
-                for (int block = 0; block < 240; ++block)
+                const auto start = Canvas::now() - numBlocks / blocks;
+                for (int block = 0; block < numBlocks; ++block)
                 {
+                    for (auto& [when, track] : presses)
+                        if (looper != nullptr && when == block)
+                            looper->press (LooperProcessor::actionOf (track, LooperProcessor::record));
                     if (block % 3 == 0)
                     {
                         m.getCanvas().tick (start + block / blocks);
@@ -252,6 +298,18 @@ private:
                         for (int c = 0; c < 2; ++c)
                             in.setSample (c, i, 0.3f * std::exp (-(float) ((block * 512 + i) % 13000) / 3500.0f)
                                                     * (float) (std::sin ((block * 512 + i) * 0.0151) + 0.4 * std::sin ((block * 512 + i) * 0.0288)));
+                    if (melody)         // plucked strings, one after another
+                        for (int i = 0; i < 512; ++i)
+                        {
+                            static constexpr double notes[] = { 82.4, 123.5, 164.8, 207.7, 247, 329.6, 247, 207.7 };
+                            const auto sample = block * 512 + i, t = sample % 13000;
+                            const auto hz = notes[sample / 13000 % 8];
+                            double v = 0;
+                            for (int k = 1; k < 24; ++k)
+                                v += std::sin (k * 0.9) / k * std::exp (-t * k / 26000.0) * std::sin (juce::MathConstants<double>::twoPi * hz * k * t / 48000);
+                            for (int c = 0; c < 2; ++c)
+                                in.setSample (c, i, (float) (0.25 * v * std::exp (-t / 7000.0)));
+                        }
                     m.getEngine().process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 512);
                 }
                 juce::Timer::callAfterDelay (120, [&m, image]
@@ -320,8 +378,7 @@ private:
         m.getEngine().muted = false;
         m.getCanvas().arrange();
         m.getCanvas().showAll();
-        if (args.contains ("--bold"))
-            m.setBold (true);
+        setWidth (m, args);
         chooseScheme (m, args);
         liveWindow = std::make_unique<LiveWindow> (m, 1);
         juce::Timer::callAfterDelay (7500, [this] { liveWindow.reset(); quit(); });
@@ -684,6 +741,19 @@ private:
         }
         check (juce::jmax (times[0], times[1]) < times[3] * 1.5 + 5, "ms with 27 blocks, with waves, circles and plain: " + juce::String (times[0], 1) + ", " + juce::String (times[1], 1) + ", " + juce::String (times[3], 1));
 
+        const std::function<juce::Slider* (juce::Component&)> findSlider = [&] (juce::Component& parent) -> juce::Slider*
+        {
+            for (auto* c : parent.getChildren())
+            {
+                if (auto* s = dynamic_cast<juce::Slider*> (c); s != nullptr && s->getTitle() == "Width of lines and icons")
+                    return s;
+                if (auto* s = findSlider (*c))
+                    return s;
+            }
+            return nullptr;
+        };
+        auto* lines = findSlider (m);
+
         // The panel shows and changes the same settings as the menu.
         m.showSettings();
         const std::function<juce::ComboBox* (juce::Component&, const juce::String&)> find = [&] (juce::Component& parent, const juce::String& title) -> juce::ComboBox*
@@ -697,7 +767,7 @@ private:
             }
             return nullptr;
         };
-        auto *signal = find (m, "Signal on cables"), *shape = find (m, "Cable shape"), *colours = find (m, "Colours"), *lines = find (m, "Lines and icons"), *size = find (m, "Wave amplitude");
+        auto *signal = find (m, "Signal on cables"), *shape = find (m, "Cable shape"), *colours = find (m, "Colours"), *size = find (m, "Wave amplitude");
         const bool complete = signal != nullptr && shape != nullptr && colours != nullptr && lines != nullptr && size != nullptr && find (m, "Input device") != nullptr && find (m, "Output device") != nullptr;
         check (complete, "the panel has input, output and view");
         if (complete)
@@ -748,28 +818,33 @@ private:
                     text = juce::jmin (text, contrast (c, theme::paper()));
                 const auto lines = contrast (theme::line(), theme::paper());
                 check (text >= 4.0f && lines >= 3.0f, "and readable: text " + juce::String (text, 1) + ", lines " + juce::String (lines, 1));
-                if (i != theme::blackOnWhite)
-                {
-                    invert();
-                    const bool white = theme::scheme == theme::blackOnWhite;
-                    m.saveSession();
-                    {
-                        MainComponent next (data);      // also after a restart
-                        next.keyPressed (juce::KeyPress ('i', juce::ModifierKeys::commandModifier, 0));
-                        check (white && theme::scheme == i, "cmd I, restart and back");
-                    }
-                    theme::scheme = theme::blackOnWhite;
-                    invert();
-                    check (theme::scheme == i, "cmd I and back");
-                }
+                invert();
+                const juce::String other (theme::schemes[(size_t) theme::scheme].name), name (theme::schemes[(size_t) i].name);
+                const bool pair = i < 2 || (theme::isLight (i) ? name == other + " light" : other == name + " light");
+                check (pair && theme::isLight (i) == (theme::paper().getBrightness() < 0.5f), "cmd I: from " + name + " to " + other);
+                invert();
+                check (theme::scheme == i, "and back");
             }
-            for (const bool bold : { true, false })
+            for (const float width : { 2.3f, 4.0f, 1.0f })
             {
-                lines->setSelectedItemIndex (bold ? 1 : 0, juce::sendNotificationSync);
+                lines->setValue (width, juce::sendNotificationSync);
+                const bool applied = std::abs (theme::width - width) < 0.01f;
+                const auto icon = theme::iconSize();
                 m.saveSession();
-                const bool applied = theme::bold == bold;
                 MainComponent next (data);
-                check (applied && theme::bold == bold, bold ? "bold lines, remembered" : "fine lines, remembered");
+                check (applied && std::abs (theme::width - width) < 0.01f && (width > 1) == (icon > theme::fontSize), "lines of " + juce::String (width, 1) + " px, icons of " + juce::String (icon, 1) + ", remembered");
+            }
+            {
+                // From before there was a slider.
+                const auto old = data.getSiblingFile ("old-settings");
+                old.createDirectory();
+                old.getChildFile ("NamRig.settings").replaceWithText ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<PROPERTIES><VALUE name=\"bold\" val=\"1\"/></PROPERTIES>\n");
+                {
+                    MainComponent next (old);
+                    check (std::abs (theme::width - 2) < 0.01f, "the former bold lines are 2 px");
+                }
+                old.deleteRecursively();
+                m.setWidth (1);
             }
             auto* panel = signal->getParentComponent()->getParentComponent();
             check (panel->isKeyboardFocusContainer(), "tab stays in the panel");
@@ -850,6 +925,23 @@ private:
         rig = e.save();
         const auto before = e.getPosition (e.getNodes()[1]);
         check (m.loadRig (*rig.createXml(), true, {}) && e.getPosition (e.getNodes()[1]) == before, "a new one stays as it is");
+
+        // Recorders are taller than they were.
+        m.newRig (0);
+        canvas.arrange();
+        canvas.select (e.getNodes()[1]);
+        canvas.addItem ("block:recorder");
+        canvas.arrange();
+        const auto recorder = canvas.getSelectedNode(), below = e.add ("gate", {});
+        canvas.sync();
+        const auto old = e.getPosition (recorder) + juce::Point<int> (0, NodeView::listHeight / 2);
+        e.setPosition (recorder, old);
+        e.setPosition (below, old + juce::Point<int> (0, findView (m, recorder)->getHeight() - NodeView::listHeight + 30));
+        rig = e.save();
+        rig.setProperty ("version", 3, nullptr);
+        check (m.loadRig (*rig.createXml(), true, {}) && crooked() == 0, "a recorder of an older rig keeps its straight cables");
+        const auto last = e.getNodes()[e.getNodes().size() - 1], list = e.getNodes()[e.getNodes().size() - 2];
+        check (e.get (last)->kind == "gate" && e.get (list)->kind == "recorder" && e.getPosition (last).y > e.getPosition (list).y + findView (m, list)->getHeight(), "and what was below it makes room");
         return failures;
     }
 
@@ -926,6 +1018,259 @@ private:
         if (again != nullptr)
             again->lastFile().deleteFile();
         mp3.deleteFile();
+        return failures;
+    }
+
+    static juce::Button* buttonOf (NodeView& v, const juce::String& title, int which = 0)
+    {
+        for (auto* c : v.getChildren())
+            if (auto* b = dynamic_cast<juce::Button*> (c); b != nullptr && b->getTitle() == title && which-- == 0)
+                return b;
+        return nullptr;
+    }
+
+    /** The looper, the spectrum and the list of recordings, with their controls. */
+    static int blocksTest (MainComponent& m)
+    {
+        int failures = 0;
+        const auto check = [&] (bool ok, const juce::String& what)
+        {
+            failures += ok ? 0 : 1;
+            std::cout << (ok ? "  ok   " : "  FAIL ") << "blocks: " << what << std::endl;
+        };
+        auto& e = m.getEngine();
+        auto& canvas = m.getCanvas();
+        int sample = 0;
+        const auto play = [&] (int n, double hz)
+        {
+            juce::AudioBuffer<float> in (2, 480), out (2, 480);
+            for (; n > 0; n -= 480)
+            {
+                for (int i = 0; i < 480; ++i, ++sample)
+                    for (int c = 0; c < 2; ++c)
+                        in.setSample (c, i, (c == 0 ? 0.5f : -0.5f) * (float) std::sin (juce::MathConstants<double>::twoPi * hz * sample / 48000));
+                e.process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 480);
+                if (sample % 1440 == 0)
+                {
+                    canvas.tick (sample / 48000.0);
+                    if (e.tick())
+                        canvas.refreshNodes();
+                }
+            }
+        };
+        const auto inside = [] (NodeView& v)
+        {
+            for (auto* c : v.getChildren())
+                if (c->isVisible() && ! c->getBounds().isEmpty() && ! v.card().contains (c->getBounds()))
+                    return false;
+            return true;
+        };
+        const auto add = [&] (const char* kind)
+        {
+            m.newRig (0);
+            canvas.arrange();
+            canvas.select (e.getNodes()[0]);
+            canvas.addItem ("block:" + juce::String (kind));
+            e.prepare (48000, 480, 2, 2);
+            dynamic_cast<InputProcessor*> (e.get (e.getNodes()[0]))->right = 1;     // the sides are opposite
+            e.routingChanged();
+            const auto id = canvas.getSelectedNode();
+            bool overlap = false;
+            for (auto a : e.getNodes())
+                for (auto b : e.getNodes())
+                    overlap = overlap || (a != b && findView (m, a)->card().translated (findView (m, a)->getX(), findView (m, a)->getY())
+                                                      .intersects (findView (m, b)->card().translated (findView (m, b)->getX(), findView (m, b)->getY())));
+            check (e.get (id)->kind == kind && e.getCables().size() == 3 && ! overlap && inside (*findView (m, id)), juce::String (kind) + " joins the chain and has enough room");
+            return id;
+        };
+
+        {
+            const auto id = add ("spectrum");
+            auto& v = *findView (m, id);
+            SpectrumDisplay* display = nullptr;
+            for (auto* c : v.getChildren())
+                if (auto* d = dynamic_cast<SpectrumDisplay*> (c))
+                    display = d;
+            for (const int detail : { 0, 1, 2 })
+                for (const double hz : { 110.0, 1000.0, 7000.0 })
+                {
+                    e.get (id)->param ("detail")->value = (float) detail;
+                    play (48000, hz);
+                    const auto at = display->levelAt (hz);
+                    const auto caption = display->caption();
+                    const auto shown = caption.fromFirstOccurrenceOf (": ", false, false).getDoubleValue();
+                    check (std::abs (at + 6) < 1.6f && display->levelAt (hz * 2) < -50 && std::abs (shown - hz) < (detail == 0 ? 2.5 : 1.0), juce::String (hz) + " Hz: " + juce::String (at, 1) + " dB, " + caption);
+                }
+            check (display->caption().contains ("A8") && std::abs (e.get (e.getNodes()[1])->outPeak) < 10, "names the note");
+            e.get (id)->param ("freeze")->value = 1.0f;
+            play (4800, 7000);
+            play (48000, 200);
+            check (display->levelAt (200) < -50, "frozen");
+            e.get (id)->param ("freeze")->value = 0.0f;
+            const auto picture = [&] { return display->createComponentSnapshot (display->getLocalBounds(), true, 1.0f); };
+            for (const int view : { 0, 1, 2 })
+            {
+                e.get (id)->param ("view")->value = (float) view;
+                play (288000, 200);     // until the last row
+                const auto image = picture();
+                // 200 Hz: a third of the way from 20 Hz to 20 kHz. In the spectrogram it's a bright column.
+                const auto x = image.getWidth() / 3;
+                int bright = 0;
+                for (int y = 130; y < 160; ++y)
+                    bright += image.getPixelAt (x, y).getBrightness() > 0.6f && image.getPixelAt (x + 60, y).getBrightness() < 0.3f ? 1 : 0;
+                check (view == 1 ? bright < 10 : bright == 30, "view " + juce::String (view) + ": " + juce::String (bright) + " of 30 rows show the tone");
+            }
+            m.setScheme (theme::blackOnWhite);
+            play (1440, 200);
+            check (picture().getPixelAt (picture().getWidth() / 3, 140).getBrightness() < 0.4f, "changes its colours");
+            m.setScheme (theme::whiteOnBlack);
+            e.get (id)->param ("view")->value = 0.0f;
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            for (int i = 0; i < 30; ++i)
+                play (1440, 200);
+            const auto analysing = (juce::Time::getMillisecondCounterHiRes() - start) / 30;
+            for (int i = 0; i < 10; ++i)
+                display->createComponentSnapshot (display->getLocalBounds(), true, 2.0f);
+            const auto drawing = (juce::Time::getMillisecondCounterHiRes() - start) / 10 - analysing * 3;
+            const auto before = juce::Time::getMillisecondCounterHiRes();
+            for (int i = 0; i < 10; ++i)
+                m.createComponentSnapshot (m.getLocalBounds(), true, 2.0f);
+            const auto window = (juce::Time::getMillisecondCounterHiRes() - before) / 10;      // some machines are slow
+            check (analysing < window * 2 + 5 && drawing < window * 2 + 5, "ms to analyse and to draw: " + juce::String (analysing, 2) + ", " + juce::String (drawing, 2));
+            canvas.toggleCollapsed (id);
+            check (findView (m, id)->card().getWidth() == NodeView::collapsedWidth && ! display->isVisible(), "collapsed");
+            canvas.toggleCollapsed (id);
+            check (findView (m, id)->card().getWidth() == NodeView::cardWidthOf ("spectrum") && display->isVisible(), "and back");
+        }
+        for (const char* kind : { "spectrum", "looper", "gate" })
+        {
+            // Dropped on a cable.
+            m.newRig (0);
+            canvas.arrange();
+            const auto nodes = e.getNodes();
+            const auto a = findView (m, nodes[1]), b = findView (m, nodes[2]);
+            const auto middle = (a->getPosition() + juce::Point<int> (a->getWidth(), a->getHeight() / 2) + b->getPosition() + juce::Point<int> (0, b->getHeight() / 2)) / 2;
+            canvas.addItem ("block:" + juce::String (kind), middle);
+            const auto id = canvas.getSelectedNode();
+            bool overlap = false;
+            for (auto x : e.getNodes())
+                for (auto y : e.getNodes())
+                    overlap = overlap || (x != y && findView (m, x)->getBounds().reduced (NodeView::overhang, 0).intersects (findView (m, y)->getBounds().reduced (NodeView::overhang, 0)));
+            check (e.getCables().size() == 3 && e.get (id)->kind == kind && ! overlap && std::abs (findView (m, id)->getBounds().getCentreY() - middle.y) <= 12, juce::String (kind) + " dropped on a cable has enough room, in line with the others");
+        }
+        {
+            const auto id = add ("looper");
+            auto& v = *findView (m, id);
+            auto& l = *dynamic_cast<LooperProcessor*> (e.get (id));
+            LooperProcessor::roundTrip = 0;
+            const auto state = [&] (int track) { return l.show (track).state; };
+            using State = LooperProcessor::State;
+            auto &rec = *buttonOf (v, "Record loop"), &stop = *buttonOf (v, "Play loop"), &clear = *buttonOf (v, "Clear loop"), &mode = *buttonOf (v, "Overdub or overwrite");
+            auto& all = *buttonOf (v, "Stop or play all loops");
+            play (4800, 110);
+            check (rec.getButtonText() == "rec" && ! stop.isEnabled() && ! clear.isEnabled() && ! all.isEnabled(), "an empty looper");
+            rec.onClick();
+            play (24000, 110);
+            check (state (0) == State::recording && rec.getButtonText() == "end" && rec.getToggleState(), "records");
+            rec.onClick();
+            play (4800, 110);
+            check (state (0) == State::playing && rec.getButtonText() == "dub" && stop.getButtonText() == "stop" && all.getButtonText() == "stop all" && m.getEngine().getNodes().size() == 4, "plays");
+            mode.onClick();
+            play (1440, 110);
+            check (rec.getButtonText() == "over" && mode.getButtonText() == "overwrite" && e.canUndo(), "overwrites from now on");
+            e.undo();
+            play (1440, 110);
+            check (rec.getButtonText() == "dub" && state (0) == State::playing, "undo changes the option, not the loop");
+            l.setKey (LooperProcessor::stopAll, 2 << 16 | 1 << 8 | 90);
+            play (14400, 110);
+            check (all.getTooltip() == "Stops all loops (MIDI cc90)", "tooltip: " + all.getTooltip());
+            mode.onClick();
+            e.undo();
+            check (MidiFeed::nameOf (l.keyFor (LooperProcessor::stopAll)) == "cc90", "undo leaves the pedals alone");
+            l.setKey (LooperProcessor::stopAll, -1);
+            auto& second = *buttonOf (v, "Record loop", 1);
+            second.onClick();
+            play (9600, 110);
+            check (state (1) == State::recording && state (0) == State::playing, "a second one while the first plays");
+            all.onClick();
+            play (4800, 110);
+            check (state (0) == State::stopped && state (1) == State::stopped && all.getButtonText() == "play all", "stops all");
+
+            auto& midi = *buttonOf (v, "MIDI control");
+            midi.onClick();
+            check (rec.getButtonText() == "-" && ! rec.getToggleState(), "the buttons show their pedals");
+            rec.onClick();
+            check (rec.getButtonText() == "?" && state (0) == State::stopped, "waits for a pedal");
+            LooperProcessor::midi.add (juce::MidiMessage::controllerEvent (1, 64, 127));
+            play (4800, 110);
+            check (rec.getButtonText() == "cc64" && state (0) == State::stopped, "is assigned, without recording");
+            rec.onClick();
+            rec.onClick();
+            check (rec.getButtonText() == "-", "clicked twice: no pedal");
+            rec.onClick();
+            LooperProcessor::midi.add (juce::MidiMessage::controllerEvent (1, 64, 127));
+            play (4800, 110);
+            midi.onClick();
+            LooperProcessor::midi.add (juce::MidiMessage::controllerEvent (1, 64, 127));
+            play (4800, 110);
+            check (state (0) == State::dubbing && rec.getButtonText() == "end", "the pedal presses the button");
+            const auto rig = e.save();
+            e.load (rig);
+            auto* loaded = dynamic_cast<LooperProcessor*> (e.get (e.getNodes()[3]));
+            check (loaded != nullptr && MidiFeed::nameOf (loaded->keyFor (0)) == "cc64" && ! loaded->hasLoops(), "the rig remembers its pedals");
+            e.undo();
+            auto* back = dynamic_cast<LooperProcessor*> (e.get (id));
+            check (back != nullptr && back->hasLoops() && back->hasUnsavedLoops(), "undo brings back the rig with its loops");
+            bool asked = true;
+            m.newRig (0);
+            const auto left = e.unsavedLoops();
+            check (left.size() == 1, "loops of the former rig are not forgotten");
+            for (int i = 0; i < 150; ++i)       // more than undo remembers
+                e.beginEdit();
+            check (e.unsavedLoops().size() == 1, "even if undo can't bring them back");
+            {
+                const auto folder = juce::File::createTempFile (".loops");
+                juce::Array<juce::File> written;
+                check (LooperProcessor::save (*left[0], folder, {}, written).isEmpty() && written.size() == 2, "and can be saved: " + juce::String (written.size()));
+                folder.deleteRecursively();
+            }
+            m.whenLoopsAreSafe ([&] { asked = false; });
+            check (! asked, "without loops, nothing is asked when closing");
+            LooperProcessor::roundTrip = 0;
+        }
+        {
+            const auto was = RecorderProcessor::folder;
+            RecorderProcessor::folder = was.getChildFile ("list");
+            RecorderProcessor::folder.deleteRecursively();
+            recordings::refresh (true);
+            const auto id = add ("recorder");
+            auto& v = *findView (m, id);
+            auto& r = *dynamic_cast<RecorderProcessor*> (e.get (id));
+            const auto convert = [&] (const char* title, int n) { return buttonOf (v, title, n); };
+            canvas.refreshNodes();
+            r.start ("one");
+            play (48000, 110);
+            r.stop();
+            const auto first = r.lastFile();
+            const auto older = first.getSiblingFile ("2026-01-02 03-04-05.wav");
+            first.copyFileTo (older);
+            recordings::refresh (true);
+            canvas.refreshNodes();
+            check (convert ("Convert to MP3", 0) != nullptr && convert ("Convert to MP3", 1) != nullptr && convert ("Convert to MP3", 0)->getButtonText() == "to mp3", "the list shows both recordings");
+            convert ("Convert to MP3", 1)->onClick();
+            convert ("Convert to MP3", 0)->onClick();
+            for (int i = 0; i < 600 && (r.isSaving() || recordings::progress (older) >= 0); ++i)
+            {
+                juce::Thread::sleep (5);
+                e.tick();
+            }
+            recordings::refresh (true);
+            canvas.refreshNodes();
+            check (r.isSaved() && first.withFileExtension ("mp3").existsAsFile() && older.withFileExtension ("mp3").existsAsFile() && first.existsAsFile() && ! older.existsAsFile()
+                     && convert ("Show file", 1) != nullptr && convert ("Show file", 1)->getButtonText() == "show", "both become MP3s");
+            RecorderProcessor::folder.deleteRecursively();
+            RecorderProcessor::folder = was;
+        }
         return failures;
     }
 
@@ -1557,7 +1902,7 @@ private:
                 m.getCanvas().showAll();
             }
         }
-        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + portTest (m) + recorderTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
+        failures += boardTest (m) + viewTest (m) + collapseTest (m) + switchTest (m) + portTest (m) + recorderTest (m) + blocksTest (m) + signalTest (m, data) + deviceTest (data.getChildFile ("devices"));
         std::cout << failures << " failed" << std::endl;
         setApplicationReturnValue (failures > 0 ? 1 : 0);
         quit();

@@ -1,12 +1,15 @@
 #pragma once
 
 #include "DeviceOut.h"
+#include "Looper.h"
 #include "NamProcessor.h"
 #include "PluginHost.h"
 #include "Recorder.h"
+#include "Spectrum.h"
 
 #include <functional>
 #include <map>
+#include <set>
 
 using NodeID = juce::AudioProcessorGraph::NodeID;
 
@@ -178,6 +181,14 @@ private:
     juce::uint32 nextId = 100;
     std::vector<Cable> cables;
     std::map<juce::uint32, RecorderProcessor::Take> takes;  // of recorders that were removed
+    std::map<juce::uint32, std::shared_ptr<LooperProcessor::Loops>> loops;     // of loopers that were removed
+    std::set<juce::uint32> unsettled;       // of these, the last block may still be playing
+    void settleLoops();
+    void forgetLoops();
+public:
+    /** Loops that were not saved, of loopers that were removed or belong to another rig. */
+    std::vector<std::shared_ptr<LooperProcessor::Loops>> unsavedLoops();
+private:
     std::map<juce::uint32, std::vector<NodeID>> boards;     // the pedals of each board, in order
     std::vector<ExternalBus> buses;
     juce::String mainOutput;

@@ -160,7 +160,8 @@ void Sidebar::rebuild()
             { "input", "from interface" }, { "output", "to L / R / device" }, { "nam", "amp capture" }, { "cab", "impulse response" },
             { "gate", "remove hum" }, { "split", "1 in, 2 out" }, { "mix2", "2 in, 1 out" }, { "mix4", "4 in, 1 out" },
             { "switchin", "1 of 4 in" }, { "switchout", "1 of 4 out" },
-            { "board", "effects in a row" }, { "recorder", "saves mp3" } };
+            { "board", "effects in a row" }, { "recorder", "saves mp3" },
+            { "looper", "4 loops, midi" }, { "spectrum", "shows pitch" } };
         for (auto& [kind, title] : Engine::builtInKinds())
             add ("building blocks", { title, tags.at (kind), "block:" + kind, {} });
     }
@@ -204,7 +205,7 @@ void Sidebar::paint (juce::Graphics& g)
 {
     g.fillAll (theme::paper());
     g.setColour (theme::line());
-    g.fillRect (getWidth() - theme::rule(), 0, theme::rule(), getHeight());
+    theme::fill (g, (float) getWidth() - theme::rule(), 0, theme::rule(), (float) getHeight());
 
     if (tab != blocks)
     {
@@ -249,7 +250,7 @@ void Sidebar::paintListBoxItem (int index, juce::Graphics& g, int w, int h, bool
         const auto name = theme::shorten (r.text.isEmpty() ? String ("other") : r.text, cells - 6);
         theme::text (g, utf ("┌ ") + name, 0, area, theme::fontSize, true);
         g.setColour (theme::faint());
-        theme::text (g, theme::repeat ("─", cells - name.length() - 5), theme::cell() * (float) (name.length() + 3), area, theme::fontSize, theme::bold);
+        theme::text (g, theme::repeat ("─", cells - name.length() - 5), theme::cell() * (float) (name.length() + 3), area, theme::fontSize, theme::bold());
         return;
     }
 
@@ -260,7 +261,7 @@ void Sidebar::paintListBoxItem (int index, juce::Graphics& g, int w, int h, bool
     }
 
     g.setColour (theme::faint());
-    theme::text (g, r.last ? utf ("└─") : utf ("├─"), 0, area, theme::fontSize, theme::bold);
+    theme::text (g, r.last ? utf ("└─") : utf ("├─"), 0, area, theme::fontSize, theme::bold());
     g.setColour (isSelected ? theme::paper().withAlpha (0.7f) : theme::dim());
     const auto tag = r.tag;
     theme::textRight (g, tag, (float) w - 10, area);

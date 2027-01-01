@@ -133,6 +133,9 @@ public:
     void makeRoomForSwitches();
     /** Before version 3, cables met the blocks at their titles. Keeps straight cables straight. */
     void keepPortsInPlace();
+    /** Moves what these cables lead to to the right, with all that follows. */
+    void moveBehind (const std::vector<Cable>&, int distance);
+    void makeRoomForLists();        // of the last recordings
 private:
     void reshape (NodeID, const std::function<void()>& change);
     void remove (NodeID, bool joinNeighbours);

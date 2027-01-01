@@ -336,7 +336,7 @@ std::vector<Canvas::Circle> Canvas::circlesAlong (NodeID source, float length, f
     for (auto d = first < 0 ? first + circleGap : first; d <= length; d += circleGap)
         // Weak sound is visible, too. The largest circle still fits behind the port that it comes from.
         if (const auto loudness = loudnessAt (source, d); loudness > 0)
-            circles.push_back ({ d, juce::jmin (loudness * 12, 1.6f + loudness * loudness * 3.2f) * (theme::bold ? 1.4f : 1.0f) });
+            circles.push_back ({ d, juce::jmin (loudness * 12, 1.6f + loudness * loudness * 3.2f) * juce::jmin (1.7f, 1 + 0.4f * theme::extra()) });
     return circles;
 }
 
@@ -657,6 +657,14 @@ void Canvas::keepPortsInPlace()
     for (auto& [y, id] : fromTop)
         pushDown (id);
     sync();
+}
+
+void Canvas::makeRoomForLists()
+{
+    sync();
+    for (auto id : app.engine.getNodes())
+        if (app.engine.get (id)->kind == "recorder" && ! app.engine.isCollapsed (id))
+            keepMiddle (id, view (id)->getHeight() - NodeView::listHeight);
 }
 
 void Canvas::toggleVertical (NodeID board)
@@ -994,7 +1002,7 @@ void Canvas::paintCables (juce::Graphics& g)
         g.setColour (dim ? theme::idle() : theme::signal());
         g.strokePath (p, juce::PathStrokeType (thickness));
     };
-    const auto normal = theme::bold ? 2.6f : 1.4f, thick = theme::bold ? 4.5f : 3.0f;
+    const auto normal = theme::cable(), thick = normal + 1.6f + 0.3f * theme::extra();
 
     const auto ways = style == Signal::circles ? waysBefore() : std::map<juce::uint32, float>();
     for (auto& c : app.engine.getCables())
@@ -1035,7 +1043,7 @@ void Canvas::paintCables (juce::Graphics& g)
         {
             juce::Path dashed;
             const float pattern[] = { 5.0f, 4.0f };
-            juce::PathStrokeType ((float) theme::rule()).createDashedStroke (dashed, p, pattern, 2);
+            juce::PathStrokeType (theme::cable() * 0.75f).createDashedStroke (dashed, p, pattern, 2);
             g.setColour (theme::idle());
             g.fillPath (dashed);
         }
@@ -1064,7 +1072,7 @@ void Canvas::paint (juce::Graphics& g)
     juce::RectangleList<float> dots;
     for (auto y = first (origin().y, clip.getY()); y < clip.getBottom(); y += step)
         for (auto x = first (origin().x, clip.getX()); x < clip.getRight(); x += step)
-            dots.addWithoutMerging ({ x, y, (float) theme::rule(), (float) theme::rule() });
+            dots.addWithoutMerging ({ x, y, juce::jmin (2.0f, theme::rule()), juce::jmin (2.0f, theme::rule()) });
     g.fillRectList (dots);
 
     {
@@ -1193,7 +1201,7 @@ Point<int> Canvas::freeSpot (Point<int> wanted, NodeID ignore) const
 
     for (int tries = 0; tries < 40; ++tries)
     {
-        const auto area = size.withPosition (wanted).expanded (8);
+        const auto area = size.withPosition (wanted - Point<int> (NodeView::overhang, 0)).expanded (8);
         const NodeView* blocker = nullptr;
         for (auto& [uid, v] : views)
             if (v->id != ignore && ! v->isPedal() && v->getBounds().intersects (area))
@@ -1237,6 +1245,23 @@ std::unique_ptr<RigProcessor> Canvas::make (const String& what)
     return {};
 }
 
+void Canvas::moveBehind (const std::vector<Cable>& cables, int distance)
+{
+    auto& engine = app.engine;
+    std::set<juce::uint32> behind;
+    const std::function<void (NodeID)> follow = [&] (NodeID n)
+    {
+        if (behind.insert (n.uid).second)
+            for (auto& c : engine.getCables())
+                if (c.src == n)
+                    follow (c.dst);
+    };
+    for (auto& c : cables)
+        follow (c.dst);
+    for (auto uid : behind)
+        engine.setPosition (NodeID (uid), engine.getPosition (NodeID (uid)) + Point<int> ((distance + grid - 1) / grid * grid, 0));
+}
+
 void Canvas::addItem (const String& what, std::optional<Point<int>> at)
 {
     auto& engine = app.engine;
@@ -1264,9 +1289,22 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
         const auto id = create (what, *at);
         sync();
         if (const auto* v = view (id))      // centred where it was dropped
-            engine.setPosition (id, snapped (*at - Point<int> (NodeView::cardWidth / 2, v->getHeight() / 2), v->getHeight()));
+            engine.setPosition (id, snapped (*at - Point<int> (cardWidthOf (id) / 2, v->getHeight() / 2), v->getHeight()));
         if (cable)
+        {
+            const auto from = engine.getPosition (cable->src).x, to = engine.getPosition (cable->dst).x;
             engine.insertInto (*cable, id);
+            if (const auto* p = engine.get (id); p != nullptr && p->numInPorts > 0 && p->numOutPorts > 0 && from < to)
+            {
+                auto spot = engine.getPosition (id);
+                spot.x = juce::jmax (spot.x, from + cardWidthOf (cable->src) + 48);
+                if (const auto shift = spot.x + cardWidthOf (id) + 48 - to; shift > 0)
+                    moveBehind ({ { id, 0, cable->dst, cable->dstPort } }, shift);
+                sync();
+                engine.setPosition (id, freeSpot (spot, id));
+                sync();
+            }
+        }
         select (id);
         edited();
         return;
@@ -1328,21 +1366,8 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
         int nearest = Engine::farthest;
         for (auto& c : outgoing)
             nearest = juce::jmin (nearest, engine.getPosition (c.dst).x);
-        if (const auto shift = spot.x + NodeView::cardWidth + 48 - nearest; shift > 0)
-        {
-            std::set<juce::uint32> behind;
-            const std::function<void (NodeID)> follow = [&] (NodeID n)
-            {
-                if (behind.insert (n.uid).second)
-                    for (auto& c : engine.getCables())
-                        if (c.src == n)
-                            follow (c.dst);
-            };
-            for (auto& c : outgoing)
-                follow (c.dst);
-            for (auto uid : behind)
-                engine.setPosition (NodeID (uid), engine.getPosition (NodeID (uid)) + Point<int> ((shift + grid - 1) / grid * grid, 0));
-        }
+        if (const auto shift = spot.x + cardWidthOf (id) + 48 - nearest; shift > 0)
+            moveBehind (outgoing, shift);
 
         const auto port = outgoing.front().srcPort;
         for (auto& c : outgoing)
@@ -1360,6 +1385,7 @@ void Canvas::addItem (const String& what, std::optional<Point<int>> at)
 
     sync();
     engine.setPosition (id, freeSpot (engine.getPosition (id), id));
+    sync();
     select (id);
     edited();
 }

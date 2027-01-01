@@ -16,6 +16,7 @@ static String shortcut (const String& mac)
    #endif
 }
 
+static constexpr float lineWidths[] = { 1, 1.5f, 2, 2.5f, 3, 4 };      // in the menu
 static constexpr int barHeight = 44, statusHeight = 26, sidebarWidth = 280;
 
 //==============================================================================
@@ -69,8 +70,13 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
     colours.setTitle ("Colours");
     for (auto& s : theme::schemes)
         colours.addItem (s.name, colours.getNumItems() + 1);
-    lines.setTitle ("Lines and icons");
-    lines.addItemList ({ "fine", "bold, for standard displays" }, 1);
+    width.name = "Width of lines and icons";
+    width.unit = "px";
+    width.min = width.def = theme::thinnest;
+    width.max = theme::thickest;
+    width.value = theme::width;
+    lines = std::make_unique<ParamSlider> (width, false);
+    box.addAndMakeVisible (*lines);
     cables.setTitle ("Cable shape");
     cables.addItemList ({ "straight", "bent" }, 1);
     signal.setTitle ("Signal on cables");
@@ -78,15 +84,21 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
     amplitude.setTitle ("Wave amplitude");
     for (auto a : Canvas::amplitudes)
         amplitude.addItem ("x" + String (a) + (a == 1 ? ", for loud signals" : a == 16 ? ", for weak signals" : ""), a);
-    for (auto* c : { &colours, &lines, &cables, &signal, &amplitude })
+    const auto changed = [this]
     {
-        c->onChange = [this]
-        {
-            if (onView)
-                onView ({ colours.getSelectedItemIndex(), lines.getSelectedItemIndex() == 1, cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex(), amplitude.getSelectedId() });
-        };
+        if (onView)
+            onView ({ colours.getSelectedItemIndex(), width.get(), cables.getSelectedItemIndex() == 1, (Canvas::Signal) signal.getSelectedItemIndex(), amplitude.getSelectedId() });
+    };
+    for (auto* c : { &colours, &cables, &signal, &amplitude })
+    {
+        c->onChange = changed;
         box.addAndMakeVisible (c);
     }
+    lines->onValueChange = [changed, before = lines->onValueChange]     // at once, while dragging
+    {
+        before();
+        changed();
+    };
     done.onClick = [this] { setVisible (false); };
     box.addAndMakeVisible (done);
 }
@@ -94,7 +106,8 @@ SettingsPanel::SettingsPanel (AudioHost& h) : host (h)
 void SettingsPanel::refresh (const ViewOptions& view)
 {
     colours.setSelectedItemIndex (view.scheme, juce::dontSendNotification);
-    lines.setSelectedItemIndex (view.bold ? 1 : 0, juce::dontSendNotification);
+    width.value = view.width;
+    lines->refresh();
     cables.setSelectedItemIndex (view.bentCables ? 1 : 0, juce::dontSendNotification);
     signal.setSelectedItemIndex ((int) view.signal, juce::dontSendNotification);
     amplitude.setSelectedId (view.amplitude, juce::dontSendNotification);
@@ -219,7 +232,7 @@ void SettingsPanel::paintBox (juce::Graphics& g)
         theme::text (g, title, 20, { 0, top - 30, width, 24 }, theme::fontSize, true);
         const auto x = 28 + juce::roundToInt (theme::cell() * (float) title.length());
         g.setColour (theme::faint());
-        g.fillRect (x, top - 18, width - 20 - x, theme::rule());
+        theme::fill (g, (float) x, (float) top - 18, (float) (width - 20 - x), theme::rule());
         g.setColour (theme::dim());
         for (auto& l : labels)
         {
@@ -251,7 +264,9 @@ void SettingsPanel::resized()
         }
     };
     place (audioTop, audioRows());
-    place (viewTop(), { &colours, &lines, &cables, &signal, &amplitude });
+    place (viewTop(), { &colours });
+    lines->setBounds (104, viewTop() + rowHeight, 336, 24);
+    place (viewTop() + rowHeight * 2, { &cables, &signal, &amplitude });
     controlPanel.setBounds (20, box.getHeight() - 40, 130, 24);
     done.setBounds (340, box.getHeight() - 40, 100, 24);
 }
@@ -272,21 +287,16 @@ MainComponent::MainComponent (const File& dataFolder)
       catalog (dataFolder.getChildFile ("plugins.xml")),
       host (engine, *settings),
       app { catalog, engine, host, library, [this] (NodeID id) { openEditor (id); }, [this] (const String& s) { say (s); },
+            [this] { return midi.names(); },
             [this] (const File& f) { RecorderProcessor::folder = f; settings->setValue ("recordings", f.getFullPathName()); } },
       canvas (app), sidebar (app), panel (host)
 {
     folder.getChildFile ("Rigs").createDirectory();
     theme::scheme = settings->getBoolValue ("light") ? theme::blackOnWhite : theme::whiteOnBlack;      // before there were schemes
     for (size_t i = 0; i < theme::schemes.size(); ++i)
-    {
         if (settings->getValue ("scheme") == theme::schemes[i].name)
             theme::scheme = (int) i;
-        if (settings->getValue ("darkScheme") == theme::schemes[i].name)
-            darkScheme = (int) i;
-    }
-    if (theme::scheme != theme::blackOnWhite)
-        darkScheme = theme::scheme;
-    theme::bold = settings->getBoolValue ("bold");
+    theme::setWidth ((float) settings->getDoubleValue ("lineWidth", settings->getBoolValue ("bold") ? 2 : 1));     // "bold": before there was a slider
     look.refresh();
     juce::LookAndFeel::setDefaultLookAndFeel (&look);
 
@@ -321,7 +331,7 @@ MainComponent::MainComponent (const File& dataFolder)
     panel.onView = [this] (const ViewOptions& v)
     {
         if (v.scheme != theme::scheme)                  setScheme (v.scheme);
-        if (v.bold != theme::bold)                      setBold (v.bold);
+        if (std::abs (v.width - theme::width) > 0.001f)     setWidth (v.width);
         if (v.bentCables != canvas.hasBentCables())     setBentCables (v.bentCables);
         if (v.signal != canvas.getSignalStyle())        setSignalStyle (v.signal);
         if (v.amplitude != canvas.getAmplitude())       setAmplitude (v.amplitude);
@@ -499,6 +509,8 @@ bool MainComponent::loadRig (const juce::XmlElement& xml, bool withPlugins, cons
         canvas.makeRoomForSwitches();
     if ((int) rig["version"] < 3)
         canvas.keepPortsInPlace();
+    else if ((int) rig["version"] < 4)
+        canvas.makeRoomForLists();
     return true;
 }
 
@@ -600,6 +612,66 @@ void MainComponent::saveRig (bool askForName, std::function<void()> then)
         engine.document = c.getResult().withFileExtension ("namrig").getFullPathName();
         saveRig (false, then);
     });
+}
+
+/** Lines have whole pixels on the display where the window is now. */
+void MainComponent::matchDisplay()
+{
+    if (getPeer() != nullptr)
+        if (const auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect (getScreenBounds()))
+            if (theme::setScale (display->scale))
+                themeChanged();
+}
+
+void MainComponent::syncMidi()
+{
+    bool wanted = false;
+    for (auto id : engine.getNodes())
+        wanted = wanted || engine.get (id)->kind == "looper";
+    midi.sync (wanted);
+    LooperProcessor::roundTrip = juce::roundToInt (host.latencyMs() * engine.getSampleRate() / 1000);
+}
+
+void MainComponent::whenLoopsAreSafe (std::function<void()> next)
+{
+    std::vector<NodeID> unsaved;
+    for (auto id : engine.getNodes())
+        if (auto* looper = dynamic_cast<LooperProcessor*> (engine.get (id)); looper != nullptr && looper->hasUnsavedLoops())
+            unsaved.push_back (id);
+    const auto removed = engine.unsavedLoops();
+    if (unsaved.empty() && removed.empty())
+    {
+        next();
+        return;
+    }
+    juce::NativeMessageBox::showForOptionsAsync (
+        juce::MessageBoxOptions().withTitle ("Save the loops?")
+                                 .withMessage (String (unsaved.empty() ? "You removed a looper with loops that are not saved. " : "") + "Otherwise they are lost when NamRig is closed. They are saved as WAV files in \"" + RecorderProcessor::folder.getFileName() + "\".")
+                                 .withButton ("Save", 1).withButton ("Cancel", 0).withButton ("Don't save", 2)
+                                 .withAssociatedComponent (this),
+        [safe = SafePointer<MainComponent> (this), next = std::move (next), unsaved, removed] (int answer)
+        {
+            if (safe == nullptr || (answer != 1 && answer != 2))
+                return;
+            if (answer == 1)
+            {
+                juce::Array<File> written;
+                String problem;
+                for (auto id : unsaved)
+                    if (auto* looper = dynamic_cast<LooperProcessor*> (safe->engine.get (id)))
+                        if (const auto p = looper->saveLoops (RecorderProcessor::folder, describeRig (safe->engine, id), written); p.isNotEmpty())
+                            problem = p;
+                for (auto& l : removed)
+                    if (const auto p = LooperProcessor::save (*l, RecorderProcessor::folder, {}, written); p.isNotEmpty())
+                        problem = p;
+                if (problem.isNotEmpty())
+                {
+                    safe->say (problem);
+                    return;
+                }
+            }
+            next();
+        });
 }
 
 void MainComponent::saveSession()
@@ -724,10 +796,10 @@ void MainComponent::setAmplitude (int a)
     refreshPanel();
 }
 
-void MainComponent::setBold (bool bold)
+void MainComponent::setWidth (float w)
 {
-    theme::bold = bold;
-    settings->setValue ("bold", bold);
+    theme::setWidth (w);
+    settings->setValue ("lineWidth", theme::width);
     themeChanged();
 }
 
@@ -737,11 +809,6 @@ void MainComponent::setScheme (int index)
         return;
     theme::scheme = index;
     settings->setValue ("scheme", theme::schemes[(size_t) index].name);
-    if (index != theme::blackOnWhite)
-    {
-        darkScheme = index;
-        settings->setValue ("darkScheme", theme::schemes[(size_t) index].name);
-    }
     themeChanged();
 }
 
@@ -775,6 +842,8 @@ void MainComponent::timerCallback()
     if (ticks % 30 == 0 && live)
     {
         host.poll();
+        syncMidi();
+        matchDisplay();
         updateBar();
     }
 
@@ -831,8 +900,8 @@ void MainComponent::paint (juce::Graphics& g)
 {
     g.fillAll (theme::paper());
     g.setColour (theme::line());
-    g.fillRect (0, barHeight - theme::rule(), getWidth(), theme::rule());
-    g.fillRect (0, getHeight() - statusHeight, getWidth(), theme::rule());
+    theme::fill (g, 0, (float) barHeight - theme::rule(), (float) getWidth(), theme::rule());
+    theme::fill (g, 0, (float) (getHeight() - statusHeight), (float) getWidth(), theme::rule());
     g.setColour (theme::title());
     theme::text (g, "NAMRIG", 14, { 0, 0, 100, barHeight }, 14, true);
 
@@ -961,8 +1030,11 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const String&)
             item (colours, firstScheme + i, name.substring (0, 1).toUpperCase() + name.substring (1), {}, true, theme::scheme == i);
         }
         m.addSubMenu ("Colours", colours);
-        item (m, invert, "Black on white", "cmd I", true, theme::scheme == theme::blackOnWhite);
-        item (m, bolder, "Bold lines and icons", {}, true, theme::bold);
+        item (m, invert, "Light version", "cmd I", true, theme::isLight (theme::scheme));
+        juce::PopupMenu widths;
+        for (int i = 0; i < juce::numElementsInArray (lineWidths); ++i)
+            item (widths, firstWidth + i, String (lineWidths[i], 1) + " px", {}, true, std::abs (theme::width - lineWidths[i]) < 0.05f);
+        m.addSubMenu ("Width of lines and icons", widths);
         m.addSeparator();
         item (m, straightCables, "Straight cables", canvas.hasBentCables() ? "cmd B" : "", true, ! canvas.hasBentCables());
         item (m, bentCables, "Bent cables", canvas.hasBentCables() ? "" : "cmd B", true, canvas.hasBentCables());
@@ -1025,8 +1097,7 @@ void MainComponent::run (int command)
         case remove:    canvas.deleteSelection(); break;
         case arrange:   canvas.arrange(); break;
         case showAll:   canvas.showAll(); break;
-        case invert:    setScheme (theme::scheme == theme::blackOnWhite ? darkScheme : theme::blackOnWhite); break;
-        case bolder:    setBold (! theme::bold); break;
+        case invert:    setScheme (theme::otherVersion (theme::scheme)); break;
         case straightCables: setBentCables (false); break;
         case bentCables:     setBentCables (true); break;
         case waves:  setSignalStyle (Canvas::Signal::waves); break;
@@ -1036,7 +1107,9 @@ void MainComponent::run (int command)
         case preferences: showSettings(); break;
         case addFolder: sidebar.addFolder(); break;
         default:
-            if (command >= firstAmplitude && command < firstScheme)
+            if (command >= firstWidth && command < firstAmplitude)
+                setWidth (lineWidths[command - firstWidth]);
+            else if (command >= firstAmplitude && command < firstScheme)
                 setAmplitude (Canvas::amplitudes[command - firstAmplitude]);
             else if (command >= firstScheme && command < firstRecent)
                 setScheme (command - firstScheme);

@@ -1097,6 +1097,95 @@ static void testRecorder()
         near (lengthOf (low.withFileExtension ("mp3")), 10, 0.1, "8 kHz " + problem);
     }
 
+    // The list of the last recordings.
+    {
+        const auto before = RecorderProcessor::folder;
+        RecorderProcessor::folder = folder.getChildFile ("list");
+        recordings::refresh();
+        check (recordings::latest().empty(), "no recordings yet");
+        const auto id = e.add ("recorder", {});
+        e.connect ({ mix, 0, id, 0 });
+        auto& l = *dynamic_cast<RecorderProcessor*> (e.get (id));
+        l.start ("the rig at the start, with \u00fcml\u00e4uts");
+        run (e, tone, 2, 256);
+        recordings::refresh (true);
+        check (recordings::latest().empty(), "not while it is being written");
+        l.stop ("another rig");
+        const auto first = l.lastFile();
+        check (recordings::latest().size() == 1 && ! recordings::latest()[0].isMp3 && recordings::latest()[0].file == first && recordings::latest()[0].seconds > 1, "then it is there: " + recordings::latest()[0].name);
+        for (int i = 10; i < 17; ++i)
+            first.copyFileTo (first.getSiblingFile ("2026-05-" + String (i) + " 10-20-30.wav"));
+        first.copyFileTo (first.getSiblingFile ("something else.wav"));
+        recordings::refresh (true);
+        const auto& items = recordings::latest();
+        check ((int) items.size() == recordings::shown && items[0].file == first && items[1].name == "05-16 10:20:30" && items[4].name == "05-13 10:20:30", "the five newest, only of NamRig");
+
+        const auto old = items[2].file;
+        recordings::convert (old, false, 0.01f);
+        recordings::convert (old, false, 0.01f);        // pressed twice
+        check (recordings::progress (old) >= 0 && recordings::progress (first) < 0, "is being converted");
+        for (int i = 0; i < 1000 && recordings::progress (old) >= 0; ++i)
+            juce::Thread::sleep (5);
+        recordings::refresh (true);
+        const auto mp3 = old.withFileExtension ("mp3");
+        check (items[2].file == mp3 && items[2].isMp3 && ! old.existsAsFile() && std::abs (items[2].seconds - items[1].seconds) < 0.2, "an MP3 takes the place of the WAV: " + String (items[2].seconds, 2) + " s");
+        juce::MemoryBlock data;
+        mp3.loadFileAsData (data);
+        const auto has = [&data] (const String& s)
+        {
+            const auto utf16 = s.toUTF16();
+            const auto* bytes = reinterpret_cast<const char*> (utf16.getAddress());
+            return std::search (data.begin(), data.end(), bytes, bytes + s.length() * 2) != data.end();
+        };
+        check (has ("the rig at the start, with \u00fcml\u00e4uts") && has ("Changed while recording") && has ("another rig"), "with the description of the rig, also later");
+        check (folder.getChildFile ("list").findChildFiles (File::findFiles, false, "*.part*").isEmpty(), "no temporary file is left");
+
+        // Two recorders, and files that are deleted elsewhere.
+        const auto other = e.add ("recorder", {});
+        auto& o = *dynamic_cast<RecorderProcessor*> (e.get (other));
+        l.save();
+        check (recordings::progress (first) >= 0 && o.lastFile() == File(), "the list knows what a recorder saves");
+        recordings::convert (first, false, 0.01f);
+        while (l.isSaving()) { juce::Thread::sleep (5); l.tick(); }
+        const auto firstMp3 = first.withFileExtension ("mp3");
+        check (l.isSaved() && first.existsAsFile() && items[0].file == firstMp3, "so it is converted only once");
+        firstMp3.deleteFile();
+        l.start ("");
+        run (e, tone, 2, 256);
+        l.stop();
+        check (first.existsAsFile(), "without its MP3, the original stays");
+        const auto taken = l.lastFile();
+        recordings::convert (taken, false, 0.01f);
+        check (l.isSaving(), "the recorder knows that the list converts its take");
+        for (int i = 0; i < 1000 && recordings::progress (taken) >= 0; ++i)
+            juce::Thread::sleep (5);
+        recordings::refresh (true);
+        l.tick();
+        check (! l.hasTake() && ! l.isSaving() && taken.withFileExtension ("mp3").existsAsFile(), "and that it has gone");
+        const auto longer = items[0].seconds;
+        taken.withFileExtension ("mp3").appendData (data.getData(), data.getSize());
+        recordings::refresh (true);
+        check (items[0].seconds > longer, "a changed file has a new length");
+        RecorderProcessor::toTrash = [] (const File&) { return false; };
+        const auto stuck = items[4].file;
+        recordings::convert (stuck, false, 0.01f);
+        for (int i = 0; i < 1000 && recordings::progress (stuck) >= 0; ++i)
+            juce::Thread::sleep (5);
+        recordings::refresh (true);
+        check (stuck.existsAsFile() && recordings::takeMessage().contains ("trash"), "says so if a file can't be moved to the trash");
+        RecorderProcessor::toTrash = [] (const File& f) { return f.deleteFile(); };
+        e.remove (other, false);
+
+        first.replaceWithText ("damaged");
+        recordings::convert (first, false, 0.01f);
+        for (int i = 0; i < 1000 && recordings::progress (first) >= 0; ++i)
+            juce::Thread::sleep (5);
+        recordings::refresh (true);
+        check (first.existsAsFile() && recordings::takeMessage().startsWith ("Can't read") && recordings::takeMessage().isEmpty(), "a damaged file stays, and there is a message once");
+        e.remove (id, false);
+        RecorderProcessor::folder = before;
+    }
+
     // While the sound runs in another thread.
     const auto again = e.add ("recorder", {});
     e.connect ({ mix, 0, again, 0 });
@@ -1141,6 +1230,590 @@ static void testRecorder()
         std::printf ("%s\n", folder.getFullPathName().toRawUTF8());
 }
 
+/** An engine with a looper, and an input whose value tells when it was played. */
+struct LoopRig
+{
+    explicit LoopRig (double sampleRate = 48000) : rate (sampleRate)
+    {
+        e.prepare (rate, block, 2, 2);
+        in = e.add ("input", {});
+        loop = e.add ("looper", {});
+        out = e.add ("output", {});
+        e.connect ({ in, 0, loop, 0 });
+        e.connect ({ loop, 0, out, 0 });
+        l().param ("thru")->value = 0.0f;
+        play (rate * 0.25);         // the fade after an edit, and a little history
+    }
+    LooperProcessor& l() { return *dynamic_cast<LooperProcessor*> (e.get (loop)); }
+    /** Small, and without a repetition: noise that depends only on the time. */
+    static float at (juce::int64 t)
+    {
+        auto x = (juce::uint32) t * 2654435761u;
+        x ^= x >> 15;
+        x *= 2246822519u;
+        x ^= x >> 13;
+        return ((float) (x & 0xffff) / 65536.0f - 0.5f) * 0.2f;
+    }
+    void play (double samples) { playTo (time + (juce::int64) std::llround (samples)); }
+    void playTo (juce::int64 end)
+    {
+        while (time < end)
+        {
+            const auto n = (int) juce::jmin ((juce::int64) block, end - time);
+            Audio a (2, n), b (2, n);
+            for (int i = 0; i < n; ++i)
+                for (int c = 0; c < 2; ++c)
+                    a.setSample (c, i, player ? player (time + i) : at (time + i));
+            b.clear();
+            e.process (a.getArrayOfReadPointers(), 2, b.getArrayOfWritePointers(), 2, n);
+            for (int i = 0; i < n; ++i)
+                heard.push_back (b.getSample (0, i));
+            time += n;
+            if (ticks)
+                e.tick();
+        }
+    }
+    void press (int track, LooperProcessor::Action a) { l().press (LooperProcessor::actionOf (track, a)); }
+    /** The largest difference from what should be heard. Short fades are allowed for. */
+    template <typename F> double wrong (juce::int64 from, juce::int64 to, F&& expected) const
+    {
+        double d = 0;
+        int bad = 0;
+        for (auto t = from; t < to; ++t)
+            if (const auto x = std::abs ((double) heard[(size_t) t] - (double) expected (t)); x > 1.0e-4)
+            {
+                ++bad;
+                d = juce::jmax (d, x);
+            }
+        return bad;
+    }
+
+    PluginCatalog catalog;
+    Engine e { catalog };
+    double rate;
+    static constexpr int block = 480;
+    NodeID in, loop, out;
+    juce::int64 time = 0;
+    std::vector<float> heard;
+    std::function<float (juce::int64)> player;
+    bool ticks = true;
+};
+
+static void testLooper()
+{
+    using L = LooperProcessor;
+    using State = L::State;
+    L::roundTrip = 0;
+    const auto stateOf = [] (LoopRig& r, int track) { return r.l().show (track).state; };
+    constexpr int seam = 240;       // 5 ms
+
+    {
+        LoopRig r;
+        const auto start = r.time;
+        r.press (0, L::record);
+        r.play (30000);
+        check (stateOf (r, 0) == State::recording, "records");
+        r.press (0, L::record);
+        const auto end = r.time;
+        r.play (100000);
+        check (stateOf (r, 0) == State::playing && std::abs (r.l().show (0).seconds - 0.625) < 1e-6, "the loop is as long as what was played: " + String (r.l().show (0).seconds, 4) + " s");
+        const auto expected = [&] (juce::int64 t) { return LoopRig::at (start + (t - start) % 30000); };
+        const auto bad = r.wrong (end + seam, r.time, expected);
+        check (bad <= seam * 3 && bad > 0, "and plays exactly that, with a crossfade at the seam: " + String (bad) + " other samples");
+
+        // No click at the seam: the end leads into what came before the start.
+        r.press (0, L::play);
+        r.play (4800);
+        check (stateOf (r, 0) == State::stopped && std::abs (r.heard.back()) < 1e-6, "stops");
+        const auto again = r.time;
+        r.press (0, L::play);
+        r.play (20000);
+        check (r.wrong (again + seam, r.time, [&] (juce::int64 t) { return LoopRig::at (start + (t - again)); }) == 0, "begins with the beginning again");
+        r.press (0, L::clear);
+        r.play (4800);
+        check (stateOf (r, 0) == State::empty && ! r.l().hasLoops() && std::abs (r.heard.back()) < 1e-6, "is cleared");
+    }
+
+    {
+        // A steady tone with a whole number of waves must go on without a click.
+        LoopRig r;
+        r.player = [] (juce::int64 t) { return 0.3f * (float) std::sin (juce::MathConstants<double>::twoPi * (double) t / 96); };
+        r.play (4800);
+        r.press (0, L::record);
+        r.play (9600 + 31);
+        r.press (0, L::record);
+        r.play (40000);
+        double jump = 0;
+        for (auto t = r.time - 30000; t < r.time; ++t)
+            jump = juce::jmax (jump, (double) std::abs (r.heard[(size_t) t] - r.heard[(size_t) t - 1]));
+        check (jump < 0.03, "no click at the seam: largest step " + String (jump, 4) + ", of the tone alone " + String (0.3 * 6.283 / 96, 4));
+    }
+
+    for (const int latency : { 0, 1000 })
+        for (const int late : { 2000, -3000 })
+        {
+            // Two beats of 120 bpm, ended too late or too early.
+            L::roundTrip = latency;
+            LoopRig r;
+            r.l().param ("snap")->value = 1.0f;
+            const auto start = r.time;
+            r.press (0, L::record);
+            r.play (48000 + late);
+            r.press (0, L::record);
+            r.play (480);
+            check (stateOf (r, 0) == (late > 0 ? State::playing : State::closing), late > 0 ? "a late end is cut off" : "an early end waits for the beat");
+            r.play (200000);
+            const String name = " (latency " + String (latency) + ", " + String (late) + ")";
+            check (r.l().show (0).beats == 2 && std::abs (r.l().show (0).seconds - 1) < 1e-9, "two beats exactly" + name);
+            // What was played at `start` was heard `latency` earlier, so the loop is ahead by that.
+            const auto expected = [&] (juce::int64 t) { return LoopRig::at (start + (t - start + latency) % 48000); };
+            const auto from = start + 48000 + juce::jmax (0, late) + seam;
+            const auto bad = r.wrong (from, r.time, expected);
+            check (bad <= seam * 5, "the right sound at the right time" + name + ": " + String (bad) + " other samples");
+
+            // Another track, started shortly after or before a beat: both begin exactly there.
+            for (const int off : { 1500, -1500 })
+            {
+                const int track = off > 0 ? 1 : 2;
+                const auto beat = start + ((r.time - start) / 24000 + 3) * 24000;      // the player hears it then
+                r.playTo (beat + off);
+                r.press (track, L::record);
+                r.play (480);
+                check (stateOf (r, track) == (off > 0 ? State::recording : State::waiting), off > 0 ? "begins at the beat that has just passed" : "waits for the next beat");
+                r.playTo (beat + 24000 + off);
+                r.press (track, L::record);
+                r.play (30000);
+                r.press (0, L::play);
+                if (track == 2)
+                    r.press (1, L::play);
+                const auto alone = r.time + seam;
+                r.play (60000);
+                const auto other = r.wrong (alone, r.time, [&] (juce::int64 t) { return LoopRig::at (beat + (t - beat + latency) % 24000); });
+                check (r.l().show (track).beats == 1 && other <= seam * 4, "one beat on track " + String (track + 1) + ", in time" + name + ": " + String (other) + " other samples");
+                r.press (0, L::play);
+                r.play (4800);
+            }
+        }
+
+    {
+        // A player who follows the loop hits exactly the same place, whatever the latency.
+        constexpr int latency = 777;
+        L::roundTrip = latency;
+        LoopRig r;
+        r.l().param ("snap")->value = 1.0f;
+        r.player = [] (juce::int64) { return 0.0f; };
+        r.play (4800);
+        const auto first = r.time;
+        r.player = [&] (juce::int64 t) { return t == first + 5000 ? 0.5f : 0.0f; };
+        r.press (0, L::record);
+        r.play (24000);
+        r.press (0, L::record);
+        r.play (24000);
+        r.player = [&] (juce::int64 t) { return t >= latency && (size_t) (t - latency) < r.heard.size() && r.heard[(size_t) (t - latency)] > 0.4f ? 0.25f : 0.0f; };
+        r.play (1000);
+        r.press (1, L::record);
+        r.play (24000 * 2);
+        r.press (1, L::record);
+        r.play (24000 * 2);
+        r.player = [] (juce::int64) { return 0.0f; };
+        r.play (24000);
+        const auto from = r.heard.size();
+        r.play (24000);
+        int hits = 0, wrongs = 0;
+        for (auto t = from; t < r.heard.size(); ++t)
+        {
+            hits += std::abs (r.heard[t] - 0.75f) < 0.01f ? 1 : 0;
+            wrongs += std::abs (r.heard[t]) > 0.01f && std::abs (r.heard[t] - 0.75f) > 0.01f ? 1 : 0;
+        }
+        check (hits == 1 && wrongs == 0, "played along with a loop, it lies exactly on it: " + String (hits) + " together, " + String (wrongs) + " apart");
+        L::roundTrip = 0;
+    }
+
+    for (const bool replaces : { false, true })
+    {
+        LoopRig r;
+        r.l().param ("snap")->value = 1.0f;
+        r.l().param ("mode1")->value = replaces ? 1.0f : 0.0f;
+        const auto start = r.time;
+        r.press (0, L::record);
+        r.play (96000);
+        r.press (0, L::record);
+        r.playTo (start + 96000 + 24000 + 1000);        // beat 2, a little late
+        r.press (0, L::record);
+        r.play (480);
+        check (stateOf (r, 0) == State::dubbing, "records over the loop");
+        r.playTo (start + 96000 + 48000 + 2000);        // beat 3, too late: cut off
+        r.press (0, L::record);
+        r.play (100000);
+        check (stateOf (r, 0) == State::playing, "and goes on playing");
+        const auto expected = [&] (juce::int64 t)
+        {
+            const auto p = (t - start) % 96000;
+            const auto old = LoopRig::at (start + p), added = LoopRig::at (start + 96000 + p);
+            return p < 24000 || p >= 48000 ? old : replaces ? added : old + added;
+        };
+        const auto bad = r.wrong (start + 96000 * 2, r.time, expected);
+        check (bad <= seam * 4, String (replaces ? "overwrite: only this beat is new: " : "overdub: added to this beat only: ") + String (bad) + " other samples");
+    }
+
+    {
+        // One cable on each side is enough; with more, each track has its own.
+        LoopRig r;
+        r.l().param ("thru")->value = 1.0f;
+        const auto start = r.time;
+        r.play (4800);
+        check (r.wrong (start + seam, r.time, [] (juce::int64 t) { return LoopRig::at (t); }) == 0, "the input is heard once");
+        r.l().param ("thru")->value = 0.0f;
+        r.press (3, L::record);
+        r.play (20000);
+        r.press (3, L::record);
+        r.play (1000);
+        check (std::abs (r.heard.back()) > 0 && r.l().show (3).state == State::playing, "track 4 uses the cables of track 1");
+        const auto out2 = r.e.add ("output", {});
+        dynamic_cast<OutputProcessor*> (r.e.get (out2))->left = 1;
+        r.e.connect ({ r.loop, 3, out2, 0 });
+        r.play (24000);
+        float left = 0;
+        for (auto t = r.heard.size() - 2000; t < r.heard.size(); ++t)
+            left = juce::jmax (left, std::abs (r.heard[t]));
+        check (left < 1e-5f, "with a cable of its own, it plays only there");
+        r.press (3, L::clear);
+        r.l().param ("click")->value = -6.0f;
+        r.play (48000);
+        int clicks = 0;
+        for (auto t = r.heard.size() - 48000, last = t - 10000; t < r.heard.size(); ++t)
+            if (std::abs (r.heard[t]) > 0.1f)
+            {
+                clicks += t - last > 4800 ? 1 : 0;
+                last = t;
+            }
+        check (clicks == 2, "two clicks in a second at 120 bpm: " + String (clicks));
+        r.e.connect ({ r.loop, L::clickPort, out2, 0 });
+        r.play (48000);
+        left = 0;
+        for (auto t = r.heard.size() - 24000; t < r.heard.size(); ++t)
+            left = juce::jmax (left, std::abs (r.heard[t]));
+        check (left < 1e-5f, "and elsewhere with a cable at C");
+    }
+
+    {
+        LoopRig r;
+        const auto cc = [] (int number, int value) { L::midi.add (juce::MidiMessage::controllerEvent (1, number, value)); };
+        const auto rec = L::actionOf (0, L::record), stop = (int) L::stopAll;
+        r.l().learn (rec);
+        cc (80, 0);
+        r.e.tick();
+        check (r.l().learns() == rec, "letting go of a pedal is not learned");
+        cc (80, 127);
+        r.e.tick();
+        check (r.l().learns() == -1 && MidiFeed::nameOf (r.l().keyFor (rec)) == "cc80", "learns " + MidiFeed::nameOf (r.l().keyFor (rec)));
+        r.play (480);
+        check (stateOf (r, 0) == State::empty, "learning doesn't press the button");
+        r.l().learn (stop);
+        L::midi.add (juce::MidiMessage::noteOn (2, 60, (juce::uint8) 100));
+        r.e.tick();
+        cc (80, 127);
+        cc (80, 0);
+        r.play (4800);
+        check (stateOf (r, 0) == State::recording, "the pedal records");
+        cc (81, 127);
+        cc (80, 90);
+        r.play (4800);
+        check (stateOf (r, 0) == State::playing, "the pedal ends it");
+        L::midi.add (juce::MidiMessage::noteOn (2, 60, (juce::uint8) 1));
+        r.play (4800);
+        check (stateOf (r, 0) == State::stopped, MidiFeed::nameOf (r.l().keyFor (stop)) + " stops all");
+        L::midi.add (juce::MidiMessage::noteOn (2, 60, (juce::uint8) 1));
+        r.play (4800);
+        check (stateOf (r, 0) == State::playing, "and plays all");
+
+        // Removed and brought back, with the loop and the pedals.
+        r.e.beginEdit (r.loop);
+        r.e.remove (r.loop, true);
+        r.play (4800);
+        r.e.undo();
+        r.play (4800);
+        check (stateOf (r, 0) == State::stopped && std::abs (r.l().show (0).seconds - 0.1) < 1e-6 && MidiFeed::nameOf (r.l().keyFor (rec)) == "cc80", "undo brings back the loop and its pedals");
+        r.press (0, L::play);
+        r.play (4800);
+        check (std::abs (r.heard.back()) > 0, "and it plays");
+        r.l().setKey (L::actionOf (1, L::record), r.l().keyFor (rec));
+        check (r.l().keyFor (rec) == -1, "a pedal does one thing");
+
+        // As files.
+        const auto folder = File::createTempFile (".loops");
+        juce::Array<File> written;
+        check (r.l().hasUnsavedLoops() && r.l().saveLoops (folder, "a rig", written).isEmpty() && written.size() == 1 && ! r.l().hasUnsavedLoops(), "saved: " + (written.isEmpty() ? String() : written[0].getFileName()));
+        {
+            std::unique_ptr<juce::AudioFormatReader> reader (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (written[0]), true));
+            check (reader != nullptr && reader->lengthInSamples == 4800 && reader->metadataValues[juce::WavAudioFormat::riffInfoComment] == "a rig", "with its length and description");
+        }
+        folder.deleteRecursively();
+        r.press (0, L::record);
+        r.play (4800);
+        written.clear();
+        check (r.l().saveLoops (folder, "", written).contains ("still"), "not while it is being recorded");
+        r.press (0, L::record);
+        r.play (9600);
+        check (r.l().hasUnsavedLoops(), "another layer is new again");
+    }
+
+    {
+        LoopRig r;
+        r.l().param ("snap")->value = 1.0f;
+        r.e.bpm = 97.3;
+        r.play (480);
+        r.press (0, L::record);
+        r.play (48000 * 60 / 97.3 * 4);
+        r.press (0, L::record);
+        r.play (4800);
+        r.press (1, L::record);
+        r.play (48000 * 60 / 97.3 * 3);
+        r.press (1, L::record);
+        r.play (40000);
+        r.e.bpm = 140;
+        r.play (480);
+        near (r.l().tempo(), 97.3, 0.01, "loops keep their tempo");
+        for (const double rate : { 44100.0, 96000.0, 48000.0 })
+        {
+            r.e.prepare (rate, 480, 2, 2);
+            const auto a = r.l().show (0), b = r.l().show (1);
+            check (a.beats == 4 && b.beats == 3 && std::abs (a.seconds - 4 * 60 / 97.3) < 0.001 && std::abs (a.seconds * 3 - b.seconds * 4) < 1e-9 && std::abs (r.l().tempo() - 97.3) < 0.02,
+                   String (rate) + " Hz: " + String (a.seconds, 4) + " and " + String (b.seconds, 4) + " s");
+        }
+        r.play (48000);
+        check (std::abs (r.heard.back()) > 0, "still plays");
+    }
+
+    {
+        // Nobody adds memory: the recording ends where there is no more.
+        LoopRig r;
+        r.ticks = false;
+        r.press (0, L::record);
+        r.play (48000 * 20);
+        const auto s = r.l().show (0);
+        check (s.state == State::playing && s.seconds > 9 && s.seconds < 20, "without memory it ends after " + String (s.seconds, 1) + " s");
+        r.e.tick();
+        check (r.l().errorText().isNotEmpty(), r.l().errorText());
+        r.ticks = true;
+        r.press (1, L::record);
+        r.play (48000 * 25);
+        check (r.l().show (1).state == State::recording && r.l().show (1).seconds > 24.9, "otherwise it goes on");
+        r.press (1, L::record);
+        r.play (48000);
+        for (int i : { 2, 3 })
+        {
+            r.press (i, L::record);
+            r.play (48000);
+            r.press (i, L::record);
+        }
+        r.play (4800);
+        const auto before = juce::Time::getMillisecondCounterHiRes();
+        r.ticks = false;
+        r.play (48000 * 20);
+        const auto ms = juce::Time::getMillisecondCounterHiRes() - before;
+        check (ms < 1000, "four loops for 20 s take " + String (ms, 0) + " ms");
+    }
+
+    for (const bool clicks : { false, true })
+    {
+        // Free loops keep their places when all of them stop and play again.
+        LoopRig r;
+        r.player = [&r] (juce::int64 t) { return t % 48000 == 1000 ? 0.4f : 0.0f; };
+        r.playTo (48000);
+        r.press (0, L::record);
+        r.play (96000);
+        r.press (0, L::record);
+        r.playTo (48000 * 3 + 24000);
+        r.player = [] (juce::int64 t) { return t == 48000 * 3 + 30000 ? 0.2f : 0.0f; };
+        r.press (1, L::record);
+        r.play (96000);
+        r.press (1, L::record);
+        r.play (4800);
+        if (clicks)
+            r.l().param ("click")->value = -59.0f;
+        const auto distance = [&r]
+        {
+            r.play (4800);
+            const auto from = r.heard.size();
+            r.play (96000);
+            size_t large = 0, small = 0;
+            for (auto t = from; t < r.heard.size(); ++t)
+            {
+                large = std::abs (r.heard[t] - 0.4f) < 0.01f ? t : large;
+                small = std::abs (r.heard[t] - 0.2f) < 0.01f ? t : small;
+            }
+            return ((int) small - (int) large + 96000 * 2) % 48000;
+        };
+        const auto before = distance();
+        r.l().press (L::stopAll);
+        r.play (7000);
+        r.l().press (L::stopAll);
+        const auto after = distance();
+        check (before == after && before == 29000, "stop all, play all: still " + String (after) + " samples apart");
+    }
+
+    {
+        LoopRig r;
+        r.l().param ("snap")->value = 2.0f;         // bars of two seconds
+        const auto start = r.time;
+        r.press (0, L::record);
+        r.play (96000);
+        r.press (0, L::record);
+        r.playTo (start + 96000 * 2);
+        r.press (0, L::record);
+        r.play (40000);                             // less than half a bar
+        r.press (0, L::record);
+        r.play (960);
+        juce::Array<File> written;
+        const auto folder = File::createTempFile (".loops");
+        check (r.l().hasUnsavedLoops() && r.l().saveLoops (folder, {}, written).contains ("still") && written.isEmpty(), "a layer that waits for its end can't be saved yet");
+        r.playTo (start + 96000 * 3 + 4800);
+        const auto from = r.time;
+        r.play (90000);
+        const auto bad = r.wrong (from, r.time, [&] (juce::int64 t) { return LoopRig::at (start + (t - start) % 96000) + LoopRig::at (start + 96000 * 2 + (t - start) % 96000); });
+        check (bad <= seam * 2, "a short layer becomes a whole bar: " + String (bad) + " other samples");
+        check (r.l().saveLoops (folder, {}, written).isEmpty() && written.size() == 1 && ! r.l().hasUnsavedLoops(), "then it can");
+        folder.deleteRecursively();
+
+        // While everything is silent, the beat begins with the next recording.
+        r.l().press (L::stopAll);
+        r.playTo (start + 96000 * 5 + 31000);
+        const auto second = r.time;
+        r.press (1, L::record);
+        r.play (480);
+        check (stateOf (r, 1) == State::recording, "nothing to wait for in silence");
+        r.playTo (second + 96000);
+        r.press (1, L::record);
+        r.play (100000);
+        check (r.wrong (r.time - 50000, r.time, [&] (juce::int64 t) { return LoopRig::at (second + (t - second) % 96000); }) <= seam * 2, "the first note is there");
+        r.press (0, L::play);
+        r.play (96000 * 2);
+        check (r.wrong (r.time - 96000, r.time, [&] (juce::int64 t) { return LoopRig::at (second + (t - second) % 96000) + LoopRig::at (start + (t - second) % 96000) + LoopRig::at (start + 96000 * 2 + (t - second) % 96000); }) <= seam * 4, "and the first loop joins at the same beat");
+
+        // Stopped while it waits for the end of the bar.
+        r.press (2, L::record);
+        r.play (96000 + 60000);
+        r.l().press (L::stopAll);
+        r.play (480);
+        check (stateOf (r, 2) == State::stopped && stateOf (r, 0) == State::stopped, "stops before the bar is over");
+        r.l().press (L::stopAll);
+        r.play (4800);
+        check (stateOf (r, 2) == State::playing && stateOf (r, 0) == State::playing, "and plays again at once");
+    }
+
+    {
+        LoopRig r;
+        r.press (0, L::record);
+        r.play (48000);
+        check (r.l().hasUnsavedLoops(), "what is being recorded is not saved");
+        r.press (1, L::record);
+        r.e.prepare (48000, LoopRig::block, 2, 2);          // the same device again
+        r.play (4800);
+        check (stateOf (r, 0) == State::empty && stateOf (r, 1) == State::empty, "an interruption of the sound ends recordings and forgets presses");
+        r.press (0, L::record);
+        r.play (48000 * 30);
+        r.press (0, L::record);
+        r.play (480);
+        r.press (0, L::clear);
+        r.play (48000);
+        check (stateOf (r, 0) == State::empty, "a long loop is cleared");       // and its memory freed
+        r.press (0, L::record);
+        r.play (48000 * 15);
+        r.press (0, L::record);
+        r.play (480);
+        check (std::abs (r.l().show (0).seconds - 15) < 1e-6, "and there is memory for another one");
+    }
+
+    {
+        // While the sound runs in another thread.
+        LoopRig r;
+        std::atomic<bool> ends { false };
+        std::thread audio ([&]
+        {
+            Audio in (2, 256), out (2, 256);
+            for (int i = 0; i < 256; ++i)
+                for (int c = 0; c < 2; ++c)
+                    in.setSample (c, i, LoopRig::at (i));
+            while (! ends)
+            {
+                out.clear();
+                r.e.process (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256);
+                std::this_thread::sleep_for (std::chrono::microseconds (100));
+            }
+        });
+        std::mt19937 random (3);
+        const auto folder = File::createTempFile (".loops");
+        float peak = 0;
+        int saved = 0;
+        for (int i = 0; i < 1500; ++i)
+        {
+            auto& l = r.l();
+            l.press ((int) (random() % L::numActions));
+            l.param ("snap")->value = (float) (random() % 3);
+            L::midi.add (juce::MidiMessage::controllerEvent (1, 20 + (int) (random() % 8), 127));
+            if (i % 50 == 0)
+                l.learn ((int) (random() % L::numActions));
+            for (int t = 0; t < L::tracks; ++t)
+                for (int k = 0; k < 20; ++k)
+                    peak = juce::jmax (peak, l.peakBetween (t, k / 20.0, (k + 1) / 20.0));
+            if (i % 100 == 99)
+            {
+                juce::Array<File> written;
+                l.saveLoops (folder, "x", written);
+                saved += written.size();
+            }
+            if (i % 200 == 150)
+            {
+                r.e.beginEdit();
+                r.e.remove (r.loop, false);
+                juce::ignoreUnused (r.e.unsavedLoops());
+                r.e.undo();
+            }
+            r.e.tick();
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+        ends = true;
+        audio.join();
+        folder.deleteRecursively();
+        check (peak > 0 && peak < 100 && saved > 0, "with the sound in another thread: " + String (saved) + " loops saved meanwhile");
+    }
+
+    {
+        // Whatever is pressed, whenever.
+        std::mt19937 random (7);
+        LoopRig r;
+        bool fine = true;
+        for (int i = 0; i < 4000; ++i)
+        {
+            const auto dice = random() % 100;
+            if (dice < 70)          r.l().press ((int) (random() % L::numActions));
+            else if (dice < 80)     r.l().param ("snap")->value = (float) (random() % 3);
+            else if (dice < 85)     r.l().param ("mode" + String (random() % 4 + 1))->value = (float) (random() % 2);
+            else if (dice < 88)     r.l().param ("click")->value = random() % 2 == 0 ? -60.0f : -12.0f;
+            else if (dice < 91)     r.e.bpm = 40 + (int) (random() % 200);
+            else if (dice < 93)     L::roundTrip = (int) (random() % 4000);
+            else if (dice < 94)     r.e.prepare (random() % 2 == 0 ? 48000 : 44100, 480, 2, 2);
+            else if (dice < 95)
+            {
+                r.e.beginEdit (r.loop);
+                r.e.remove (r.loop, false);
+                r.e.undo();
+            }
+            r.play (1 + random() % (random() % 5 == 0 ? 30000 : 600));
+            r.heard.back() = std::isfinite (r.heard.back()) ? r.heard.back() : 1000;
+            fine = fine && std::abs (r.heard.back()) < 100;
+            if (r.heard.size() > 4000000)
+            {
+                fine = fine && *std::max_element (r.heard.begin(), r.heard.end()) <= 1.0f;     // the limiter
+                r.heard.clear();
+            }
+        }
+        check (fine, "survives 4000 random presses");
+        L::roundTrip = 0;
+    }
+}
+
 /** Plays the VST3 files named in NAMRIG_TEST_VST3 (separated by ':'), if any. */
 static void testVst3()
 {
@@ -1173,9 +1846,10 @@ static void testVst3()
 int main (int argc, char** argv)
 {
     const juce::ScopedJuceInitialiser_GUI gui;
+    RecorderProcessor::toTrash = [] (const File& f) { return f.deleteFile(); };      // nothing of ours goes to the real one
     const std::vector<std::pair<String, std::function<void()>>> suites {
         { "nam", testNam }, { "routing", testRouting }, { "state", testState }, { "drift", testDrift },
-        { "fuzz", testFuzz }, { "library", testLibrary }, { "recorder", testRecorder }, { "plugins", testPlugins },
+        { "fuzz", testFuzz }, { "library", testLibrary }, { "recorder", testRecorder }, { "looper", testLooper }, { "plugins", testPlugins },
         { "vst3", testVst3 } };
 
     for (auto& [name, test] : suites)

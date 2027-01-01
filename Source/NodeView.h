@@ -1,6 +1,7 @@
 #pragma once
 
 #include "App.h"
+#include "Displays.h"
 
 class Canvas;
 
@@ -23,6 +24,8 @@ public:
     static constexpr int collapsedWidth = 156, portPitch = 16;
     void setCollapsed (bool);
     static int cardWidthFor (const Engine&, NodeID);
+    static constexpr int listHeight = recordings::shown * (rowHeight + 2) + 10;      // of the last recordings
+    static int cardWidthOf (const juce::String& kind) { return kind == "looper" ? 324 : kind == "spectrum" ? 516 : cardWidth; }
 
     //=== For pedalboards ======================================================
     static constexpr int plusSize = 24, boardMargin = 6;     // the space for a "+" along the row
@@ -63,6 +66,7 @@ private:
         std::vector<std::pair<juce::Component*, int>> items;     // width; 0 = fill
         juce::String label;
         int gap = 0;
+        int height = rowHeight;
     };
 
     RigProcessor* proc() const { return app.engine.get (id); }
@@ -80,6 +84,11 @@ private:
     void togglePower();
     void refreshFeet();
     void refreshRecorder();
+    void buildLooper();
+    void refreshLooper();
+    void refreshSpectrum();
+    void saveLoops();
+    void convert (const juce::File&);
     void chooseRecordings();
     juce::String portLabel (bool input, int port) const;
     juce::String neighbourAt (bool input, int port) const;
@@ -98,6 +107,15 @@ private:
     std::vector<NodeView*> pedals;
     juce::TextButton *fileButton = nullptr, *openButton = nullptr;
     juce::TextButton *record = nullptr, *saveTake = nullptr, *discard = nullptr, *recordings = nullptr;
+    struct Recording { juce::TextButton *name, *convert; juce::File file; };
+    std::vector<Recording> list;                                 // the last recordings
+    int listGeneration = -1, listPoll = 0;
+    SpectrumDisplay* spectrum = nullptr;
+    std::vector<LoopDisplay*> loops;
+    std::vector<juce::TextButton*> loopButtons, loopModes;       // by LooperProcessor::Action; by track
+    juce::TextButton* midiButton = nullptr;
+    bool assigning = false;                                      // the buttons choose what a MIDI pedal does
+    juce::String midiKeys;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ComboBox *device = nullptr, *left = nullptr, *right = nullptr, *size = nullptr;
     LevelMeter meter { "out" };

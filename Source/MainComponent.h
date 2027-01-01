@@ -1,13 +1,15 @@
 #pragma once
 
 #include "Canvas.h"
+#include "MidiInputs.h"
 #include "Sidebar.h"
 
 /** How things look, as chosen by the user. */
 struct ViewOptions
 {
     int scheme = 0;             // of theme::schemes
-    bool bold = false, bentCables = false;
+    float width = 1;            // of lines
+    bool bentCables = false;
     Canvas::Signal signal = Canvas::Signal::waves;
     int amplitude = 2;          // one of Canvas::amplitudes
 };
@@ -41,7 +43,9 @@ private:
 
     AudioHost& host;
     Box box;
-    mutable juce::ComboBox driver, input, output, rate, buffer, colours, lines, cables, signal, amplitude;
+    mutable juce::ComboBox driver, input, output, rate, buffer, colours, cables, signal, amplitude;
+    Param width;
+    std::unique_ptr<ParamSlider> lines;
     juce::TextButton done { "done" }, controlPanel { "driver settings" };
 };
 
@@ -60,8 +64,12 @@ public:
     bool loadRig (const juce::XmlElement&, bool withPlugins, const juce::String& document);
     void newRig (int layout);       // 0 linear, 1 parallel, 2 left/right
     void saveSession();
+    /** Asks first if there are loops that would be lost. */
+    void whenLoopsAreSafe (std::function<void()>);
+    void syncMidi();
+    void matchDisplay();
     void setScheme (int);
-    void setBold (bool);
+    void setWidth (float);
     void setBentCables (bool);
     void setSignalStyle (Canvas::Signal);
     void setAmplitude (int);
@@ -84,7 +92,7 @@ public:
 private:
     struct EditorWindow;
     enum Command { newLinear = 1, newParallel, newStereo, open, save, saveAs, undo, redo, remove, arrange, showAll,
-                   invert, bolder, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstAmplitude = 50, firstScheme = 60, firstRecent = 100 };
+                   invert, straightCables, bentCables, waves, circles, dashes, plain, preferences, addFolder, firstWidth = 40, firstAmplitude = 50, firstScheme = 60, firstRecent = 100 };
 
     void timerCallback() override;
     void run (int command);
@@ -96,7 +104,7 @@ private:
     bool writeRig (const juce::File&);
     void edited();
     void updateBar();
-    ViewOptions viewOptions() const { return { theme::scheme, theme::bold, canvas.hasBentCables(), canvas.getSignalStyle(), canvas.getAmplitude() }; }
+    ViewOptions viewOptions() const { return { theme::scheme, theme::width, canvas.hasBentCables(), canvas.getSignalStyle(), canvas.getAmplitude() }; }
     void refreshPanel();
     void themeChanged();
     void activate (const juce::String& item);
@@ -104,13 +112,13 @@ private:
     juce::Array<juce::File> rigFiles() const;
 
     juce::File folder;
-    int darkScheme = theme::whiteOnBlack;       // to return to after black on white
     ThemeLook look;
     std::unique_ptr<juce::PropertiesFile> settings;
     PluginCatalog catalog;
     Engine engine { catalog };
     Library library;
     AudioHost host;
+    MidiInputs midi;
     App app;
 
     Canvas canvas;
