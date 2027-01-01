@@ -230,7 +230,7 @@ Synthwave, Sunset, Neon, and the light version of Cyberpunk:
 ![Neon](docs/images/neon.png)
 ![Cyberpunk light](docs/images/cyberpunk-light.png)
 
-- **What does this do?** Point at a button, a slider or a block: the line at the bottom of the window explains it.
+- **What does this do?** Point at it: for most controls, the line at the bottom of the window says what they do. There are no pop-up tips.
 
 ## Get low latency
 

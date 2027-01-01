@@ -146,6 +146,8 @@ private:
     void pressPlay (int channel, juce::int64 now, juce::int64 from);
     juce::int64 afterCount (int channel, juce::int64 now) const;
     bool counts (juce::int64 time) const;
+    bool waits (const Track&, juce::int64 time) const;
+    juce::int64 barsBegin (int channel) const;
     void playAll (juce::int64 now);
     void moveStart (Track&, juce::int64 shift, juce::int64 now);
     void halt (int channel, juce::int64 now);

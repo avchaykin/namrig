@@ -193,10 +193,37 @@ static void testNam()
 }
 
 //==============================================================================
+/** Remembers what it was prepared for. */
+struct Probe final : RigProcessor
+{
+    explicit Probe (bool& g) : RigProcessor ("probe", "Probe", 1, 1, Bypass::none), gone (g) {}
+    ~Probe() override { gone = true; }
+    void prepare (double, int) override {}
+    void render (Audio&) override {}
+    bool& gone;
+};
+
 static void testRouting()
 {
     PluginCatalog catalog;
     constexpr int n = 24000, from = 6000;
+
+    {
+        // What the audio thread played last may contain blocks that are gone by now. They are not prepared any more
+        // when the block size changes, so none of it may be played after that, whenever the next callback comes.
+        bool gone = false;
+        Engine e (catalog);
+        e.prepare (48000, 128, 2, 2);
+        const auto pedal = e.addPedal (std::make_unique<Probe> (gone), e.add ("board", {}), -1);
+        Audio a (2, 128), b (2, 128);
+        a.clear();
+        e.process (a.getArrayOfReadPointers(), 2, b.getArrayOfWritePointers(), 2, 128);
+        e.remove (pedal, false);
+        check (! gone, "the audio thread may still play a block that was removed");
+        e.prepare (48000, 64, 2, 2);
+        e.prepare (48000, 128, 2, 2);
+        check (gone, "but not after the block size has changed");
+    }
 
     {
         Engine e (catalog);
@@ -695,6 +722,10 @@ static void testFuzz()
     Engine e (catalog);
     e.prepare (48000, 128, 2, 4);
 
+    // For looking longer: other edits, and an audio thread that is late.
+    const auto setting = [] (const char* name, int normal) { return juce::SystemStats::getEnvironmentVariable (name, String (normal)).getIntValue(); };
+    const int seconds = setting ("NAMRIG_FUZZ_SECONDS", 12), seed = setting ("NAMRIG_FUZZ_SEED", 42), pacing = setting ("NAMRIG_FUZZ_PACING", 0);
+
     std::atomic<bool> stop { false };
     std::atomic<int> blocks { 0 }, bad { 0 };
     std::thread audio ([&]
@@ -709,15 +740,16 @@ static void testFuzz()
                     if (! (std::abs (out.getSample (c, i)) <= 1.0f))
                         ++bad;
             ++blocks;
-            juce::Thread::sleep (1);
+            if (const auto pause = (blocks * 7) % 5; pacing == 0 || pause > 1)
+                juce::Thread::sleep (pacing == 0 ? 1 : pause * pacing);
         }
     });
 
-    std::mt19937 random (42);
+    std::mt19937 random ((unsigned) seed);
     const auto pick = [&] (int n) { return (int) (random() % (unsigned) juce::jmax (1, n)); };
     const auto kinds = Engine::builtInKinds();
     const char* models[] = { "A2.nam", "lstm.nam", "slimmable_container.nam", "wavenet.nam" };
-    const auto until = juce::Time::getMillisecondCounter() + 12000;
+    const auto until = juce::Time::getMillisecondCounter() + (juce::uint32) seconds * 1000;
     int edits = 0;
 
     while (juce::Time::getMillisecondCounter() < until)
@@ -917,6 +949,14 @@ static void testPlugins()
             check (q->getInstance() == nullptr && q->errorText().isNotEmpty(), "safe mode leaves plugins out");
             check (level (run (safe, sine (2, 24000, 48000), 2, 128), 0, 6000) > 0.1f, "and passes the signal through");
             check (safe.reload (id), "it can be loaded later");
+            {
+                Audio click (2, 72000);
+                click.clear();
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < 100; ++i)
+                        click.setSample (c, 4800 + i, 0.5f);
+                check (run (safe, click, 2, 128).getMagnitude (0, 30000, 40000) > 0.01f, "and is heard at once");
+            }
             q = dynamic_cast<PluginProcessor*> (safe.get (id));
             near (q->getInstance()->getParameters()[0]->getValue(), 0.25, 0.02, "without losing its settings");
             check (safe.getCables().size() == 2, "or its cables");
@@ -2123,9 +2163,207 @@ static void testLoopMarks()
     }
 }
 
+/** Bars are counted in one channel while something else happens to it or to another one. */
+static void testCounting()
+{
+    using L = LooperProcessor;
+    using State = L::State;
+    L::roundTrip = 0;
+    constexpr int beat = 24000, bar = beat * 4;
+    const auto picture = [] (LoopRig& r, int channel, int track = 0) { const auto all = r.l().tracksOf (channel); return track < (int) all.size() ? all[(size_t) track] : L::Picture {}; };
+    const auto set = [] (LoopRig& r, const char* name, int v) { r.l().param (name)->value = (float) v; };
+    const auto tap = [] (LoopRig& r, int channel, L::Action a, double samples) { r.press (channel, a); r.play (samples); };
+    const auto loudest = [] (const LoopRig& r, juce::int64 from, juce::int64 to) { float v = 0; for (auto t = from; t < to; ++t) v = juce::jmax (v, std::abs (r.heard[(size_t) t])); return v; };
+    const auto steady = [&] (LoopRig& r) { r.player = [] (juce::int64) { return 0.1f; }; set (r, "click", -60); };     // a loop is then heard as 0.1
+    /** Channel 1 with a loop that is stopped. */
+    const auto stopped = [&] (LoopRig& r, int mode, int start)
+    {
+        steady (r);
+        tap (r, 0, L::record, bar);
+        tap (r, 0, L::record, beat);
+        tap (r, 0, L::play, beat * 1.3);
+        set (r, "mode1", mode);
+        set (r, "start", start);
+    };
+
+    // The next channel counts while one is being recorded: that one goes on as usual.
+    for (const bool layer : { false, true })
+    {
+        LoopRig r;
+        if (layer)
+            stopped (r, 0, 1);
+        else
+            steady (r);
+        set (r, "start", 1);
+        tap (r, 0, L::record, bar + beat * 5.9);
+        set (r, "start", 3);
+        tap (r, 1, L::record, beat * 2);
+        check (r.l().countsDown() > 0 && picture (r, 0).wait == 0 && picture (r, 1).wait > 0, String (layer ? "a layer" : "a loop") + ": only the other channel waits");
+        tap (r, 0, L::record, beat * 3);
+        check (picture (r, 0).state == State::playing, "and when the recording ends, it plays");
+        check (loudest (r, r.time - beat, r.time) > 0.09f, "and is heard");
+        check (r.l().countsDown() > 0, "the other one still counts");
+    }
+
+    // On a bar of what is still being recorded, although nothing snaps.
+    for (const double into : { 0.3, 2.3, 5.7 })
+    {
+        LoopRig r;
+        steady (r);
+        set (r, "start", 1);
+        const auto first = r.time + bar;
+        tap (r, 0, L::record, bar + beat * into);
+        r.press (1, L::record);
+        r.play (LoopRig::block);
+        const auto begins = r.time + picture (r, 1).wait - first;
+        check (picture (r, 1).wait > 0 && begins % bar == 0, "pressed " + String (into) + " beats into a recording: begins " + String ((double) begins / beat, 3) + " beats after it");
+    }
+
+    // On a bar of what is playing, although it was started by hand at another time than the loop before it.
+    {
+        LoopRig r;
+        steady (r);
+        set (r, "start", 1);
+        for (int c = 0; c < 2; ++c)
+        {
+            tap (r, c, L::record, bar + beat * (4 + c));
+            r.play (bar * 2);
+            tap (r, c, L::record, beat);
+        }
+        r.l().press (L::stopAll);
+        r.play (beat * 1.1);
+        tap (r, 0, L::play, beat * 2.4);
+        const auto second = r.time;
+        tap (r, 1, L::play, beat);
+        tap (r, 0, L::play, beat * 1.2);
+        r.press (0, L::record);
+        r.play (LoopRig::block);
+        const auto begins = r.time + picture (r, 0, 0).wait - second;
+        check (picture (r, 0, 0).wait > 0 && begins % bar == 0, "begins " + String ((double) begins / beat, 3) + " beats after the loop that is heard");
+    }
+
+    // A track that was added by hand between the beats doesn't say where the bars begin.
+    for (const int way : { 0, 1, 2, 3, 4 })
+    {
+        LoopRig r;
+        steady (r);
+        set (r, "start", 1);
+        const auto first = r.time + bar;
+        tap (r, 0, L::record, bar * 3);
+        tap (r, 0, L::record, bar + beat * 1.3);
+        const auto slot = picture (r, 0).slot;
+        set (r, "mode1", 2);
+        tap (r, 0, L::record, bar);
+        tap (r, 0, L::record, bar * 3);
+        check (r.l().tracksOf (0).size() == 2, "two tracks");
+        if (way == 1 || way == 4)
+            r.l().removeTrack (slot);
+        if (way == 2 || way == 3)
+            r.l().moveTrack (slot, way == 2 ? 0 : 2);
+        r.play (beat * 1.1);
+        const auto changed = r.time;
+        const auto ratio = way == 4 ? 44100 / 48000.0 : 1.0;
+        if (way == 4)
+            r.e.prepare (44100, LoopRig::block, 2, 2);
+        r.press (1, L::record);
+        r.play (LoopRig::block);
+        const auto begins = (double) (changed - first) * ratio + (double) (r.time - changed + picture (r, 1).wait);
+        const auto off = std::remainder (begins, bar * ratio);
+        const char* ways[] = { "nothing else", "the first one removed", "moved to the bottom", "moved to another channel", "removed, and another sample rate" };
+        check (picture (r, 1).wait > 0 && std::abs (off) < (way == 4 ? 4 : 0.5), String (ways[way]) + ": begins " + String (off / beat, 3) + " beats after a bar");
+    }
+
+    // The audio is restarted when the counted recording has just begun: what plays goes on.
+    for (const int snap : { 0, 1, 2 })
+        for (const int mode : { 0, 1, 2 })
+        {
+            LoopRig r;
+            stopped (r, mode, 1);
+            set (r, "snap", snap);
+            tap (r, 0, L::record, LoopRig::block);
+            check (r.l().countsDown() > 0, "counts");
+            for (int i = 0; i < 1000 && r.l().countsDown() > 0; ++i)
+                r.play (LoopRig::block);
+            r.play (beat * 0.2);
+            r.e.prepare (48000, LoopRig::block, 2, 2);
+            r.play (beat);
+            check (loudest (r, r.time - beat / 2, r.time) > 0.09f, "snap " + String (snap) + ", mode " + String (mode) + ": the loop plays on after a restart");
+        }
+
+    // A loop that is moved while bars are counted doesn't play into them.
+    {
+        LoopRig r;
+        stopped (r, 2, 2);
+        const auto slot = picture (r, 0).slot;
+        tap (r, 0, L::record, beat * 2.5);
+        r.l().moveTrack (slot, 1);
+        auto from = r.time;
+        r.play (beat * 5);
+        check (r.l().tracksOf (1).size() == 1 && loudest (r, from, r.time) < 0.02f && r.l().countsDown() > 0, "moved away from a channel that counts, a loop stays silent");
+    }
+    {
+        LoopRig r;
+        stopped (r, 2, 2);
+        tap (r, 1, L::record, beat * 2.5);
+        r.l().moveTrack (picture (r, 0).slot, 1);
+        const auto from = r.time;
+        r.play (beat * 5);
+        check (r.l().tracksOf (1).size() == 2 && loudest (r, from, r.time) < 0.02f && r.l().countsDown() > 0, "moved to a channel that counts, it waits");
+        r.play (beat * 2);
+        check (loudest (r, r.time - beat, r.time) > 0.09f, "and starts with the recording");
+    }
+
+    // Whatever ends the count also ends what was waiting for it.
+    for (const int way : { 0, 1, 2, 3 })
+    {
+        LoopRig r;
+        stopped (r, way == 3 ? 0 : 2, 2);
+        tap (r, 0, L::record, beat * 2.5);
+        const auto from = r.time;
+        if (way == 0)
+        {
+            int removed = 0;
+            for (auto& p : r.l().tracksOf (0))
+                if (p.wait > 0 && (p.state == State::waiting || p.state == State::recording))
+                {
+                    r.l().removeTrack (p.slot);
+                    ++removed;
+                }
+            check (removed == 1, "one track waits");
+        }
+        if (way == 1)
+            r.e.prepare (48000, LoopRig::block, 2, 2);
+        if (way == 2)
+            r.e.prepare (44100, LoopRig::block, 2, 2);
+        if (way == 3)
+            r.e.prepare (48000, 64, 2, 2);
+        r.play (bar * 3);
+        const char* ways[] = { "the waiting track is removed", "the audio is restarted", "at another rate", "with a layer waiting" };
+        check (loudest (r, from, r.time) < 0.02f && r.l().countsDown() == 0 && picture (r, 0).state == State::stopped, String (ways[way]) + ": nothing starts later: " + String (loudest (r, from, r.time)));
+    }
+
+    // No track is left: nothing starts either.
+    {
+        LoopRig r;
+        steady (r);
+        set (r, "mode1", 2);
+        for (int i = 0; i < L::maxTracks; ++i)
+        {
+            tap (r, 0, L::record, 9600);
+            tap (r, 0, L::record, 9600);
+        }
+        tap (r, 0, L::play, beat);
+        set (r, "start", 1);
+        const auto from = r.time;
+        tap (r, 0, L::record, bar * 2);
+        check (r.l().tracksOf (0).size() == (size_t) L::maxTracks && r.l().errorText().isNotEmpty() && loudest (r, from, r.time) < 0.02f, "all tracks are in use: says so and stays silent");
+    }
+}
+
 static void testTracks()
 {
     testLoopMarks();
+    testCounting();
     testVolumeAndCopies();
     using L = LooperProcessor;
     using State = L::State;

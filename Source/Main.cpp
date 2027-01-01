@@ -1378,6 +1378,27 @@ private:
             check (help.getY() > y || help.getHeight() == HelpLine::height, "mouse at " + juce::String (y) + ": the line begins at " + juce::String (help.getY()));
         }
 
+        // The settings are above it.
+        m.setSize (980, 534);
+        m.showSettings();
+        help.point (nullptr, {});
+        juce::Button* done = nullptr;
+        const std::function<void (juce::Component&)> find = [&] (juce::Component& c)
+        {
+            if (auto* b = dynamic_cast<juce::Button*> (&c); b != nullptr && b->getButtonText() == "done" && b->isShowing() == m.isShowing())
+                done = b;
+            for (auto* child : c.getChildren())
+                find (*child);
+        };
+        find (m);
+        if (done != nullptr)
+            check (m.getLocalArea (done->getParentComponent(), done->getParentComponent()->getLocalBounds()).getBottom() <= help.getY(), "the settings end above it in the smallest window");
+        else
+            check (false, "the settings are open");
+        if (done != nullptr)
+            done->onClick();
+        m.setSize (980, 560);
+
         // Messages come first, until the mouse goes somewhere else.
         help.point (&all, { 600, 300 });
         m.say ("Saved");

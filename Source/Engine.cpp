@@ -34,6 +34,13 @@ void Engine::prepare (double newRate, int newBlock, int ins, int outs)
     mainIns = ins;
     mainOuts = outs;
     graph.releaseResources();       // otherwise, blocks don't notice that the sound was interrupted
+    {
+        // The audio thread may still hold the old order of blocks, with some that were removed since. They are not
+        // prepared any more, so it must not play them if the block size happens to be the same again: take it away now.
+        juce::AudioBuffer<float> nothing (1, 1);
+        juce::MidiBuffer none;
+        graph.processBlock (nothing, none);
+    }
     prepareGraph();
 }
 
@@ -385,6 +392,7 @@ bool Engine::reload (NodeID id)
     const auto kept = cables;
     const auto keptBoards = boards;
     remove (id, false);
+    graph.rebuild();        // it doesn't look at the blocks themselves, and would go on playing the old one under the same number
     addProcessor (std::move (next), position, id);
     setCollapsed (id, collapsed);
     boards = keptBoards;

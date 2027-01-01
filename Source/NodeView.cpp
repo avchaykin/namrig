@@ -1154,7 +1154,7 @@ void NodeView::refreshLooper()
             now << " ";
         }
         if (const int left = p->countsDown(); left > 0)
-            now << "recording starts in " << left << (left == 1 ? " beat" : " beats");
+            now << "starts in " << left << (left == 1 ? " beat" : " beats");
         else
             now << String (p->tempo(), 1) << " bpm" << (p->beatNow() >= 0 ? "" : p->hasLoops() ? ", the beat starts with play" : ", beat 1 starts with rec");
     }

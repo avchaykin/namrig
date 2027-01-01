@@ -254,8 +254,12 @@ void SettingsPanel::paint (juce::Graphics& g) { g.fillAll (theme::paper().withAl
 
 void SettingsPanel::resized()
 {
-    box.setBounds (getLocalBounds().withSizeKeepingCentre (460, viewTop() + rowHeight * 5 + 46));
-    const auto place = [] (int y, const juce::Array<juce::ComboBox*>& boxes)
+    const auto area = getLocalBounds().withTrimmedBottom (HelpLine::height);        // which explains the controls
+    const auto height = [this] { return viewTop() + rowHeight * 5 + 46; };
+    for (rowHeight = 32; rowHeight > 26 && height() > area.getHeight() - 8;)
+        --rowHeight;
+    box.setBounds (area.withSizeKeepingCentre (460, height()));
+    const auto place = [this] (int y, const juce::Array<juce::ComboBox*>& boxes)
     {
         for (auto* c : boxes)
         {

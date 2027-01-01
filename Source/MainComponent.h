@@ -34,7 +34,8 @@ private:
         juce::String message;
         std::function<void (juce::Graphics&)> onPaint;
     };
-    static constexpr int rowHeight = 32, audioTop = 78;
+    static constexpr int audioTop = 78;
+    int rowHeight = 32;         // less in a small window
     int viewTop() const { return audioTop + rowHeight * audioRows().size() + 86; }
     juce::Array<juce::ComboBox*> audioRows() const;
     void refreshAudio();
